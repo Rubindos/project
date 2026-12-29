@@ -1669,6 +1669,11 @@ function findNearestPartNode(part,wx,wy,maxDistMm){
   }
   return best;
 }
+function isZLayerName(layer){
+  const u=String(layer||'').trim().toUpperCase().replace(/^B_/,'');
+  return /^(?:Z|NZ|N2|VO)(?:_|$)/.test(u);
+}
+
 function draw(){
   ctx.clearRect(0,0,canvas.width,canvas.height);
   if(!currentSheet)return;
@@ -1691,46 +1696,60 @@ function draw(){
     const isCut=cutSheetIds.has(currentSheet.id)||cutPartKeys.has(`${currentSheet.id}::${p.uid}`);
     const isSelected=selectedPartUids.has(p.uid);
 
+    // 1. Заливка и рамка детали
     ctx.fillStyle=isScrap?'rgba(220,38,38,0.28)':isCut?'rgba(15,118,110,0.18)':isSelected?'rgba(37,99,235,0.22)':'rgba(37,99,235,0.08)';
     ctx.fillRect(x,y,w,h);
     ctx.strokeStyle=isScrap?'#dc2626':isSelected?'#2563eb':(p.uid===hoverPartUid?'#0284c7':'#1d4ed8');
     ctx.lineWidth=isSelected?3.5:1.5;
     ctx.strokeRect(x,y,w,h);
 
-    (p.contours||[]).forEach(c=>{
+    // 2. Контуры: сначала слои Z / пазы (чтобы не терялись), потом FK / IK
+    const contours=p.contours||[];
+    contours.forEach(c=>{
       const pts=c.points||[];
       if(pts.length<2)return;
       const isFk=isFkLayerName(c.layer);
+      const isZ=isZLayerName(c.layer);
       ctx.beginPath();
       pts.forEach((pt,i)=>{
         const cx=ox+pt[0]*scale, cy=oy+(sh-pt[1])*scale;
         i?ctx.lineTo(cx,cy):ctx.moveTo(cx,cy);
       });
       ctx.closePath();
-      ctx.strokeStyle=isSelected?(isFk?'#1d4ed8':'#ea580c'):(isFk?'#111827':'#d97706');
-      ctx.lineWidth=isSelected&&isFk?2.8:1.2;
+      if(isZ){
+        ctx.fillStyle='rgba(245,158,11,0.18)';
+        ctx.fill();
+        ctx.strokeStyle=isSelected?'#b45309':'#d97706';
+        ctx.lineWidth=isSelected?2.2:1.5;
+      } else {
+        ctx.strokeStyle=isSelected?(isFk?'#1d4ed8':'#ea580c'):(isFk?'#111827':'#7c3aed');
+        ctx.lineWidth=isSelected&&isFk?2.8:1.2;
+      }
       ctx.stroke();
     });
 
+    // 3. Присадки / отверстия (p.holes) — рисуются отдельным слоем поверх детали
+    (p.holes||[]).forEach(hl=>{
+      const hx=ox+hl.x*scale, hy=oy+(sh-hl.y)*scale;
+      const hr=Math.max(2.5, (Number(hl.r)||2.5)*scale);
+      const isZ=isZLayerName(hl.layer);
+      ctx.beginPath();
+      ctx.arc(hx,hy,hr,0,Math.PI*2);
+      ctx.fillStyle=isZ?'rgba(245,158,11,0.55)':'rgba(16,185,129,0.55)';
+      ctx.fill();
+      ctx.strokeStyle=isZ?'#b45309':'#047857';
+      ctx.lineWidth=1.2;
+      ctx.stroke();
+    });
+
+    // 4. Подпись детали
     const seq=ord.indexOf(p.uid);
     ctx.fillStyle=isSelected?'#1e3a8a':'#111827';
     ctx.font='bold 12px Arial';
     ctx.fillText(`${seq>=0?'FK#'+(seq+1)+' ':''}${p.label}`,x+4,y+15);
-
-    const ep=entryMap[p.uid];
-    if(ep){
-      const ex=ox+ep.x*scale, ey=oy+(sh-ep.y)*scale;
-      ctx.fillStyle='#dc2626';
-      ctx.beginPath();
-      ctx.arc(ex,ey,7,0,Math.PI*2);
-      ctx.fill();
-      ctx.strokeStyle='#fff';
-      ctx.lineWidth=1.8;
-      ctx.stroke();
-    }
   });
 
-  // Отрисовка узлов FK для всех выделенных деталей
+  // 5. Узлы FK для всех выделенных деталей (под точкой врезки, чтобы не перекрывать её)
   parts.filter(p=>selectedPartUids.has(p.uid)).forEach(sp=>{
     const nodes=collectPartNodes(sp);
     nodes.forEach(n=>{
@@ -1746,10 +1765,32 @@ function draw(){
     });
   });
 
+  // 6. Выбранные точки врезки (поверх всех узлов — всегда остаются ярко выделенными)
+  parts.forEach(p=>{
+    const ep=entryMap[p.uid];
+    if(!ep)return;
+    const ex=ox+ep.x*scale, ey=oy+(sh-ep.y)*scale;
+    ctx.save();
+    ctx.strokeStyle='#dc2626';
+    ctx.lineWidth=2.6;
+    ctx.beginPath();
+    ctx.arc(ex,ey,11,0,Math.PI*2);
+    ctx.stroke();
+    ctx.fillStyle='#dc2626';
+    ctx.beginPath();
+    ctx.arc(ex,ey,6.5,0,Math.PI*2);
+    ctx.fill();
+    ctx.strokeStyle='#fff';
+    ctx.lineWidth=1.8;
+    ctx.stroke();
+    ctx.restore();
+  });
+
+  // 7. Подсказка при наведении на узел FK
   if(hoverNode){
     const hx=ox+hoverNode.x*scale, hy=oy+(sh-hoverNode.y)*scale;
     ctx.save();
-    ctx.strokeStyle='#dc2626';
+    ctx.strokeStyle='#f59e0b';
     ctx.lineWidth=2.5;
     ctx.beginPath();
     ctx.arc(hx,hy,13,0,Math.PI*2);
