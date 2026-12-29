@@ -1673,20 +1673,23 @@ function draw(){
   ctx.clearRect(0,0,canvas.width,canvas.height);
   if(!currentSheet)return;
   const {sw,sh,scale,ox,oy}=getCanvasTransform();
-  ctx.fillStyle='#fff'; ctx.fillRect(ox,oy,sw*scale,sh*scale);
-  ctx.strokeStyle='#111827'; ctx.lineWidth=2; ctx.strokeRect(ox,oy,sw*scale,sh*scale);
+  ctx.fillStyle='#fff';
+  ctx.fillRect(ox,oy,sw*scale,sh*scale);
+  ctx.strokeStyle='#111827';
+  ctx.lineWidth=2;
+  ctx.strokeRect(ox,oy,sw*scale,sh*scale);
 
   const parts=currentSheet.parts||[];
-  for(const u of Array.from(selectedPartUids)){ if(!parts.some(p=>p.uid===u)) selectedPartUids.delete(u); }
+  for(const u of Array.from(selectedPartUids)){
+    if(!parts.some(p=>p.uid===u)) selectedPartUids.delete(u);
+  }
   const ord=orderMap[currentSheet.id]||[], scrapKeys=new Set(scrapItems.map(x=>x.key));
-  let selectedPart=null;
 
   parts.forEach(p=>{
     const x=ox+p.x*scale, y=oy+(sh-p.y-p.h)*scale, w=p.w*scale, h=p.h*scale;
     const isScrap=scrapKeys.has(`${currentSheet.id}::${p.uid}`);
     const isCut=cutSheetIds.has(currentSheet.id)||cutPartKeys.has(`${currentSheet.id}::${p.uid}`);
     const isSelected=selectedPartUids.has(p.uid);
-    if(isSelected) selectedPart=p;
 
     ctx.fillStyle=isScrap?'rgba(220,38,38,0.28)':isCut?'rgba(15,118,110,0.18)':isSelected?'rgba(37,99,235,0.22)':'rgba(37,99,235,0.08)';
     ctx.fillRect(x,y,w,h);
@@ -1695,10 +1698,14 @@ function draw(){
     ctx.strokeRect(x,y,w,h);
 
     (p.contours||[]).forEach(c=>{
-      const pts=c.points||[]; if(pts.length<2)return;
+      const pts=c.points||[];
+      if(pts.length<2)return;
       const isFk=isFkLayerName(c.layer);
       ctx.beginPath();
-      pts.forEach((pt,i)=>{const cx=ox+pt[0]*scale,cy=oy+(sh-pt[1])*scale;i?ctx.lineTo(cx,cy):ctx.moveTo(cx,cy);});
+      pts.forEach((pt,i)=>{
+        const cx=ox+pt[0]*scale, cy=oy+(sh-pt[1])*scale;
+        i?ctx.lineTo(cx,cy):ctx.moveTo(cx,cy);
+      });
       ctx.closePath();
       ctx.strokeStyle=isSelected?(isFk?'#1d4ed8':'#ea580c'):(isFk?'#111827':'#d97706');
       ctx.lineWidth=isSelected&&isFk?2.8:1.2;
@@ -1713,14 +1720,52 @@ function draw(){
     const ep=entryMap[p.uid];
     if(ep){
       const ex=ox+ep.x*scale, ey=oy+(sh-ep.y)*scale;
-      ctx.fillStyle='#dc2626'; ctx.beginPath(); ctx.arc(ex,ey,7,0,Math.PI*2); ctx.fill();
-      ctx.strokeStyle='#fff'; ctx.lineWidth=1.8; ctx.stroke();
+      ctx.fillStyle='#dc2626';
+      ctx.beginPath();
+      ctx.arc(ex,ey,7,0,Math.PI*2);
+      ctx.fill();
+      ctx.strokeStyle='#fff';
+      ctx.lineWidth=1.8;
+      ctx.stroke();
     }
   });
 
-  
+  // Отрисовка узлов FK для всех выделенных деталей
+  parts.filter(p=>selectedPartUids.has(p.uid)).forEach(sp=>{
+    const nodes=collectPartNodes(sp);
+    nodes.forEach(n=>{
+      const nx=ox+n.x*scale, ny=oy+(sh-n.y)*scale;
+      const isActive=hoverNode&&hoverNodePartUid===sp.uid&&Math.abs(hoverNode.x-n.x)<1e-3&&Math.abs(hoverNode.y-n.y)<1e-3;
+      ctx.fillStyle=isActive?'#f59e0b':(n.isFk?'#2563eb':'#ea580c');
+      ctx.strokeStyle='#fff';
+      ctx.lineWidth=1.6;
+      ctx.beginPath();
+      ctx.arc(nx,ny,isActive?8:5,0,Math.PI*2);
+      ctx.fill();
+      ctx.stroke();
+    });
+  });
+
+  if(hoverNode){
+    const hx=ox+hoverNode.x*scale, hy=oy+(sh-hoverNode.y)*scale;
+    ctx.save();
+    ctx.strokeStyle='#dc2626';
+    ctx.lineWidth=2.5;
+    ctx.beginPath();
+    ctx.arc(hx,hy,13,0,Math.PI*2);
+    ctx.stroke();
+    const tag=`Узел FK: X=${hoverNode.x.toFixed(1)} Y=${hoverNode.y.toFixed(1)}`;
+    ctx.font='bold 12px Arial';
+    const tw=ctx.measureText(tag).width+12;
+    const bx=Math.min(canvas.width-tw-8,hx+14), by=Math.max(24,hy-12);
+    ctx.fillStyle='rgba(17,24,39,0.92)';
+    ctx.fillRect(bx,by-16,tw,22);
+    ctx.fillStyle='#fef08a';
+    ctx.fillText(tag,bx+6,by);
+    ctx.restore();
   }
 }
+
 canvas.addEventListener('mousemove',e=>{
   if(!currentSheet)return;
   const {wx,wy,scale}=eventToWorld(e);
@@ -1729,7 +1774,6 @@ canvas.addEventListener('mousemove',e=>{
   const nextHoverUid=hit?hit.uid:'';
   const snapRadiusMm=Math.max(22,30/Math.max(0.05,scale));
 
-  // Без Shift ищем ближайший узел FK среди уже выделенных деталей (в приоритете та, над которой курсор)
   let nextNode=null, nextNodePartUid='';
   if(hit&&selectedPartUids.has(hit.uid)){
     const n=findNearestPartNode(hit,wx,wy,snapRadiusMm);
@@ -1753,94 +1797,12 @@ canvas.addEventListener('mousemove',e=>{
   if(changed) draw();
 });
 
-canvas.addEventListener('mouseleave',()=>{hoverPartUid='';hoverNode=null;hoverNodePartUid='';draw();});
-
-canvas.addEventListener('click',e=>{
-  if(!currentSheet)return;
-  const {wx,wy,scale}=eventToWorld(e);
-  const parts=currentSheet.parts||[];
-  const hit=parts.find(p=>wx>=p.x&&wx<=p.x+p.w&&wy>=p.y&&wy<=p.y+p.h);
-
-  if(scrapMode&&hit){toggleScrapPart(currentSheet,hit);return;}
-  if(cutMode&&hit){
-    const k=`${currentSheet.id}::${hit.uid}`;
-    cutPartKeys.has(k)?cutPartKeys.delete(k):cutPartKeys.add(k);
-    renderCutLists();draw();return;
-  }
-
-  const snapRadiusMm=Math.max(22,30/Math.max(0.05,scale));
-
-  // 1. Клик по подсвеченному узлу FK уже выделенной детали (без Shift) — ставит точку врезки, деталь остаётся выделенной
-  if(hoverNode&&hoverNodePartUid&&selectedPartUids.has(hoverNodePartUid)){
-    entryMap[hoverNodePartUid]={x:hoverNode.x,y:hoverNode.y};
-    draw();return;
-  }
-
-  // 2. Клик по пустому месту — ничего не сбрасываем
-  if(!hit)return;
-
-  // 3. Повторный клик по уже выделенной детали (вне узла) — снимает выделение, убирает из FK# и удаляет точку врезки
-  if(selectedPartUids.has(hit.uid)){
-    selectedPartUids.delete(hit.uid);
-    delete entryMap[hit.uid];
-    const ord=orderMap[currentSheet.id]||[];
-    const idx=ord.indexOf(hit.uid);
-    if(idx!==-1){
-      ord.splice(idx,1);
-      orderMap[currentSheet.id]=ord;
-      renderOrderList();
-    }
-    if(hoverNodePartUid===hit.uid){hoverNode=null;hoverNodePartUid='';}
-    draw();return;
-  }
-
-  // 4. Клик по новой детали — выделяет её (оставляя прежние выделенными) и добавляет в порядок FK#
-  selectedPartUids.add(hit.uid);
-  const ord=orderMap[currentSheet.id]||[];
-  if(!ord.includes(hit.uid)){
-    ord.push(hit.uid);
-    orderMap[currentSheet.id]=ord;
-    renderOrderList();
-  }
-  const n=findNearestPartNode(hit,wx,wy,snapRadiusMm);
-  hoverNode=n;
-  hoverNodePartUid=n?hit.uid:'';
+canvas.addEventListener('mouseleave',()=>{
+  hoverPartUid='';
+  hoverNode=null;
+  hoverNodePartUid='';
   draw();
 });
-canvas.addEventListener('mouseleave',()=>{hoverPartUid='';hoverNode=null;draw();});
-canvas.addEventListener('mousemove',e=>{
-  if(!currentSheet)return;
-  const {wx,wy,scale}=eventToWorld(e);
-  const parts=currentSheet.parts||[];
-  const hit=parts.find(p=>wx>=p.x&&wx<=p.x+p.w&&wy>=p.y&&wy<=p.y+p.h);
-  const nextHoverUid=hit?hit.uid:'';
-  const snapRadiusMm=Math.max(22,30/Math.max(0.05,scale));
-
-  // Без Shift ищем ближайший узел FK среди уже выделенных деталей (в приоритете та, над которой курсор)
-  let nextNode=null, nextNodePartUid='';
-  if(hit&&selectedPartUids.has(hit.uid)){
-    const n=findNearestPartNode(hit,wx,wy,snapRadiusMm);
-    if(n){nextNode=n;nextNodePartUid=hit.uid;}
-  }
-  if(!nextNode){
-    let best=null, bestUid='';
-    for(const p of parts){
-      if(!selectedPartUids.has(p.uid))continue;
-      const n=findNearestPartNode(p,wx,wy,snapRadiusMm);
-      if(n&&(!best||n.score<best.score)){best=n;bestUid=p.uid;}
-    }
-    nextNode=best;
-    nextNodePartUid=bestUid;
-  }
-
-  const changed=nextHoverUid!==hoverPartUid||nextNodePartUid!==hoverNodePartUid||((nextNode?.x)!==(hoverNode?.x)||(nextNode?.y)!==(hoverNode?.y));
-  hoverPartUid=nextHoverUid;
-  hoverNode=nextNode;
-  hoverNodePartUid=nextNodePartUid;
-  if(changed) draw();
-});
-
-canvas.addEventListener('mouseleave',()=>{hoverPartUid='';hoverNode=null;hoverNodePartUid='';draw();});
 
 canvas.addEventListener('click',e=>{
   if(!currentSheet)return;
@@ -1857,16 +1819,13 @@ canvas.addEventListener('click',e=>{
 
   const snapRadiusMm=Math.max(22,30/Math.max(0.05,scale));
 
-  // 1. Клик по подсвеченному узлу FK уже выделенной детали (без Shift) — ставит точку врезки, деталь остаётся выделенной
   if(hoverNode&&hoverNodePartUid&&selectedPartUids.has(hoverNodePartUid)){
     entryMap[hoverNodePartUid]={x:hoverNode.x,y:hoverNode.y};
     draw();return;
   }
 
-  // 2. Клик по пустому месту — ничего не сбрасываем
   if(!hit)return;
 
-  // 3. Повторный клик по уже выделенной детали (вне узла) — снимает выделение, убирает из FK# и удаляет точку врезки
   if(selectedPartUids.has(hit.uid)){
     selectedPartUids.delete(hit.uid);
     delete entryMap[hit.uid];
@@ -1881,7 +1840,6 @@ canvas.addEventListener('click',e=>{
     draw();return;
   }
 
-  // 4. Клик по новой детали — выделяет её (оставляя прежние выделенными) и добавляет в порядок FK#
   selectedPartUids.add(hit.uid);
   const ord=orderMap[currentSheet.id]||[];
   if(!ord.includes(hit.uid)){
