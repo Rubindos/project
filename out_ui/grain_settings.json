@@ -1,0 +1,109 @@
+{
+  "respect_grain": true,
+  "overrides": {
+    "I_100_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_3_1": {
+      "grain_dir": "V",
+      "has_grain": true
+    },
+    "I_41_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_42_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_43_1": {
+      "grain_dir": "V",
+      "has_grain": true
+    },
+    "I_45_2": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_49_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_4_1": {
+      "grain_dir": "V",
+      "has_grain": true
+    },
+    "I_50_1": {
+      "grain_dir": "V",
+      "has_grain": true
+    },
+    "I_51_1": {
+      "grain_dir": "V",
+      "has_grain": true
+    },
+    "I_54_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_55_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_5_1": {
+      "grain_dir": "V",
+      "has_grain": true
+    },
+    "I_71_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_72_3": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_75_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_77_6": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_78_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_79_3": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_80_4": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_84_3": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_86_1": {
+      "has_grain": true,
+      "grain_dir": "V"
+    },
+    "I_8_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_93_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    },
+    "I_94_1": {
+      "grain_dir": "V",
+      "has_grain": true
+    },
+    "I_99_1": {
+      "grain_dir": "H",
+      "has_grain": true
+    }
+  }
+}
