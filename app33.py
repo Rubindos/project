@@ -1761,19 +1761,52 @@ canvas.addEventListener('click',e=>{
   const {wx,wy,scale}=eventToWorld(e);
   const parts=currentSheet.parts||[];
   const hit=parts.find(p=>wx>=p.x&&wx<=p.x+p.w&&wy>=p.y&&wy<=p.y+p.h);
+
   if(scrapMode&&hit){toggleScrapPart(currentSheet,hit);return;}
-  if(cutMode&&hit){const k=`${currentSheet.id}::${hit.uid}`;cutPartKeys.has(k)?cutPartKeys.delete(k):cutPartKeys.add(k);renderCutLists();draw();return;}
+  if(cutMode&&hit){
+    const k=`${currentSheet.id}::${hit.uid}`;
+    cutPartKeys.has(k)?cutPartKeys.delete(k):cutPartKeys.add(k);
+    renderCutLists();draw();return;
+  }
+
   const selectedPart=parts.find(p=>p.uid===selectedPartUid);
   const snapRadiusMm=Math.max(22,30/Math.max(0.05,scale));
   const nearNode=selectedPart?findNearestPartNode(selectedPart,wx,wy,snapRadiusMm):null;
+
+  // Клик по узлу FK или Shift+клик — ставит/переносит точку врезки
   if(selectedPart&&(nearNode||(e.shiftKey&&hit&&hit.uid===selectedPart.uid))){
     entryMap[selectedPart.uid]=nearNode?{x:nearNode.x,y:nearNode.y}:{x:wx,y:wy};
     draw();return;
   }
-  if(!hit)return;
+
+  // Клик по пустому месту — снимает только выделение
+  if(!hit){
+    selectedPartUid='';hoverNode=null;draw();return;
+  }
+
+  // Повторный клик по уже выделенной детали — снимает выделение и убирает из FK#
+  if(hit.uid===selectedPartUid){
+    const ord=orderMap[currentSheet.id]||[];
+    const idx=ord.indexOf(hit.uid);
+    if(idx!==-1){
+      ord.splice(idx,1);
+      orderMap[currentSheet.id]=ord;
+      renderOrderList();
+    }
+    selectedPartUid='';
+    hoverNode=null;
+    draw();
+    return;
+  }
+
+  // Клик по другой детали — выделяет её и добавляет в порядок FK#
   selectedPartUid=hit.uid;
   const ord=orderMap[currentSheet.id]||[];
-  if(!ord.includes(hit.uid)){ord.push(hit.uid);orderMap[currentSheet.id]=ord;renderOrderList();}
+  if(!ord.includes(hit.uid)){
+    ord.push(hit.uid);
+    orderMap[currentSheet.id]=ord;
+    renderOrderList();
+  }
   hoverNode=findNearestPartNode(hit,wx,wy,snapRadiusMm);
   draw();
 });
