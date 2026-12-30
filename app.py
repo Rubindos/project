@@ -7,6 +7,7 @@ import ctypes
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -201,11 +202,40 @@ app = Flask(__name__)
 BASE_DIR = Path(".")
 DXF_IN_DIR = BASE_DIR / "dxf_in"
 OUT_DIR = BASE_DIR / "out_ui"
+LABELS_DIR = OUT_DIR / "labels"
+GCODE_DIR = OUT_DIR / "gcode"
 ORDER_FILE = OUT_DIR / "cut_order.json"
 LAYER_PROFILES_FILE = OUT_DIR / "layer_profiles.json"
 REMNANTS_FILE = OUT_DIR / "remnants.json"
 SCRAP_FILE = OUT_DIR / "scrap_queue.json"
 PRINTER_SETTINGS_FILE = OUT_DIR / "printer_settings.json"
+DXF_FOLDER_FILE = OUT_DIR / "dxf_folder.json"
+DXF_FILES_FILE = OUT_DIR / "dxf_files.json"
+
+
+def safe_layout_name(sheet_id: str) -> str:
+    name = re.sub(r"[^0-9A-Za-zА-Яа-я_.-]+", "_", str(sheet_id), flags=re.UNICODE).strip("._")
+    return name or "layout"
+
+
+def get_layout_output_dir(sheet_id: str) -> Path:
+    layout_dir = OUT_DIR / safe_layout_name(sheet_id)
+    (layout_dir / "Бирки").mkdir(parents=True, exist_ok=True)
+    (layout_dir / "G-код").mkdir(parents=True, exist_ok=True)
+    return layout_dir
+
+
+def load_dxf_folder() -> Path:
+    global DXF_IN_DIR
+    data = _load_json(DXF_FOLDER_FILE, dict)
+    folder = Path(str(data.get("folder", ""))).expanduser()
+    if folder.is_absolute() and folder.is_dir():
+        DXF_IN_DIR = folder
+    elif DXF_IN_DIR.exists():
+        DXF_IN_DIR.mkdir(parents=True, exist_ok=True)
+    else:
+        DXF_IN_DIR.mkdir(parents=True, exist_ok=True)
+    return DXF_IN_DIR
 
 
 def _dto_from_part_dict(part_dict: dict, default_thickness: str = "unknown") -> PlacedPartDTO:
@@ -481,7 +511,8 @@ def default_rule_for_layer(layer: str) -> dict:
             depth = float(parts[-1].replace(",", "."))
         except ValueError:
             pass
-        return {**DEFAULT_LAYER_RULE, "strategy": "pocket_offset", "depth": depth, "pass_depth": min(3.0, depth) if depth > 0 else 3.0}
+        strategy = "contour_in" if u_clean.startswith("Z_") else "pocket_offset"
+        return {**DEFAULT_LAYER_RULE, "strategy": strategy, "depth": depth, "pass_depth": min(3.0, depth) if depth > 0 else 3.0}
     return {**DEFAULT_LAYER_RULE, "strategy": "drill", "depth": 10.0, "pass_depth": 10.0, "feed_z": 2500.0, "feed_xy": 4000.0}
 
 
@@ -509,7 +540,6 @@ def _collect_dxf_entities(msp, contours, back_contours, holes, edge_segs, layers
             if txt:
                 name_holder[0] = txt
         elif etype == "INSERT":
-            # Поддержка вложенных блоков (разные DXF из Базиса/AutoCAD)
             try:
                 blk = e.doc.blocks.get(e.dxf.name)
                 if blk is not None:
@@ -526,7 +556,7 @@ def _collect_dxf_entities(msp, contours, back_contours, holes, edge_segs, layers
                     (back_contours if is_back_layer(u_layer) else contours).append((u_layer, poly))
                     all_xs.extend([cx - r, cx + r])
                     all_ys.extend([cy - r, cy + r])
-            elif not is_contour_layer(u_layer) and not is_edge_layer(u_layer):
+            elif is_groove_layer(u_layer) or (not is_contour_layer(u_layer) and not is_edge_layer(u_layer)):
                 holes.append((u_layer, cx, cy, r))
         elif etype in ("LWPOLYLINE", "POLYLINE"):
             pts = _lwpoly_to_points_with_arcs(e) if etype == "LWPOLYLINE" else clean_poly([(float(v.dxf.location.x), float(v.dxf.location.y)) for v in e.vertices])
@@ -679,7 +709,7 @@ def part_dict_to_template(part_dict: dict, thickness: str) -> PartTemplate:
 def make_short_nc_name(sheet: SheetDTO) -> str:
     th = str(sheet.thickness or "X").replace("unknown", "X")
     tag = "P" if sheet.is_scrap else ("R" if sheet.is_remnant else "L")
-    return f"{th}_{tag}{sheet.sheet_idx}.nc"
+    return f"{th}_{tag}{sheet.sheet_idx}.cnc"
 
 
 class MaxRectsSheet:
@@ -688,9 +718,10 @@ class MaxRectsSheet:
         self.is_remnant, self.remnant_id, self.orig_w, self.orig_h = is_remnant, remnant_id, orig_w, orig_h
         self.free_rects: List[Tuple[float, float, float, float]] = [(0.0, 0.0, width, height)]
         self.placed: List[Tuple[PartTemplate, str, int, float, float, float, float]] = []
+        self.used_right = 0.0
 
     def _current_max_x(self) -> float:
-        return max((p[3] + p[5] + self.gap for p in self.placed), default=0.0)
+        return self.used_right
 
     def try_place(self, tpl: PartTemplate, label: str, allow_rotate: bool) -> bool:
         req_w, req_h = tpl.width + self.gap, tpl.height + self.gap
@@ -705,7 +736,14 @@ class MaxRectsSheet:
                 if rw <= fw + EPS and rh <= fh + EPS:
                     sh_s, lo_s = min(abs(fw - rw), abs(fh - rh)), max(abs(fw - rw), abs(fh - rh))
                     area_fit, new_right = fw * fh - rw * rh, max(cur_max_x, fx + rw)
-                    score = (new_right, fx, fy, sh_s) if self.heuristic == "STRIP_Y" else ((fx, fy, sh_s, lo_s) if self.heuristic == "LEFT_BL" else (area_fit, sh_s, fx, fy))
+                    if self.heuristic == "STRIP_Y":
+                        score = (new_right, fx, fy, sh_s)
+                    elif self.heuristic == "LEFT_BL":
+                        score = (fx, fy, sh_s, lo_s)
+                    elif self.heuristic == "BSSF_X":
+                        score = (sh_s, lo_s, area_fit, fx, fy)
+                    else:
+                        score = (area_fit, sh_s, lo_s, fx, fy)
                     if best_score is None or score < best_score:
                         best_score, best_rect, best_angle = score, (fx, fy, rw, rh), angle
                         best_w, best_h = (tpl.width, tpl.height) if angle == 0 else (tpl.height, tpl.width)
@@ -715,6 +753,7 @@ class MaxRectsSheet:
         self._split_free_rects(px, py, pw, ph)
         self._prune_free_rects()
         self.placed.append((tpl, label, best_angle, px, py, best_w, best_h))
+        self.used_right = max(self.used_right, px + best_w + self.gap)
         return True
 
     def _split_free_rects(self, px: float, py: float, pw: float, ph: float) -> None:
@@ -786,12 +825,26 @@ def pack_sheets_with_remnants(templates: Sequence[PartTemplate], cfg: NestingCon
     ]
     heuristics = ["STRIP_Y", "LEFT_BL", "BSSF_X", "BAF_X"]
     candidates = []
-    for key_fn in sort_keys:
-        ordered = sorted(base_instances, key=key_fn, reverse=True)
+    instance_orders = [sorted(base_instances, key=key_fn, reverse=True) for key_fn in sort_keys]
+    if cfg.compact and cfg.variant > 0 and base_instances:
+        rng = random.Random(cfg.variant)
+        for _ in range(2):
+            randomized = list(base_instances)
+            rng.shuffle(randomized)
+            instance_orders.append(randomized)
+    for ordered in instance_orders:
         for h_name in heuristics:
             packed, unplaced = _run_maxrects_packing(ordered, cfg, h_name, remnants_for_th, allow_new_sheets=allow_new_sheets)
-            last_x = max((p.x + p.w for p in packed[-1][4]), default=0.0) / max(1.0, packed[-1][0]) if packed else 0.0
-            candidates.append(((unplaced, len(packed), last_x), packed))
+            used_bounds = []
+            for sheet_w, sheet_h, _, _, parts in packed:
+                used_w = max((p.x + p.w for p in parts), default=cfg.margin) - cfg.margin + max(0.0, cfg.part_gap)
+                used_h = max((p.y + p.h for p in parts), default=cfg.margin) - cfg.margin + max(0.0, cfg.part_gap)
+                used_bounds.append((max(0.0, used_w), max(0.0, used_h), sheet_w, sheet_h))
+            used_bbox_area = sum(min(w, sw) * min(h, sh) for w, h, sw, sh in used_bounds)
+            max_used_width = max((w / max(1.0, sw) for w, _, sw, _ in used_bounds), default=0.0)
+            max_used_height = max((h / max(1.0, sh) for _, h, _, sh in used_bounds), default=0.0)
+            total_used_width = sum(w / max(1.0, sw) for w, _, sw, _ in used_bounds)
+            candidates.append(((unplaced, len(packed), max_used_width, total_used_width, used_bbox_area, max_used_height), packed))
             if not cfg.compact:
                 break
         if not cfg.compact:
@@ -806,18 +859,32 @@ def pack_sheets_with_remnants(templates: Sequence[PartTemplate], cfg: NestingCon
     return candidates[0][1]
 
 
-def build_sheets_dto(cfg: NestingConfigDTO, remnants: List[dict], saved_profiles: Dict[str, dict]):
-    files = sorted(DXF_IN_DIR.glob("*.dxf")) if DXF_IN_DIR.exists() else []
+def prepare_nesting_sources(saved_profiles: Dict[str, dict]):
+    folder = load_dxf_folder()
+    selected = _load_json(DXF_FILES_FILE, list)
+    if isinstance(selected, dict):
+        selected_names = {str(name) for name in selected.get("files", [])}
+        selection_configured = True
+    else:
+        selected_names = {str(name) for name in selected} if isinstance(selected, list) and selected else set()
+        selection_configured = bool(selected_names)
+    all_files = sorted(folder.rglob("*.dxf"), key=lambda p: p.name.lower())
+    files = [p for p in all_files if not selection_configured or p.name in selected_names]
     raw_templates = [load_part(f) for f in files]
     templates = attach_back_sides(raw_templates)
     all_layers = sorted({lay for t in raw_templates for lay in t.layers})
     new_layers = [lay for lay in all_layers if lay not in saved_profiles]
     profiles = {**{lay: default_rule_for_layer(lay) for lay in new_layers}, **saved_profiles}
-
     by_th: Dict[str, List[PartTemplate]] = defaultdict(list)
     for t in templates:
         by_th[t.thickness].append(t)
+    return by_th, all_layers, new_layers, sorted(saved_profiles.keys()), profiles
 
+
+def build_sheets_dto(cfg: NestingConfigDTO, remnants: List[dict], saved_profiles: Dict[str, dict], prepared=None):
+    if prepared is None:
+        prepared = prepare_nesting_sources(saved_profiles)
+    by_th, all_layers, new_layers, saved_layers, profiles = prepared
     sheets: List[SheetDTO] = []
     for th in sorted(by_th.keys()):
         rems_th = [r for r in remnants if str(r.get("thickness", "")) == str(th)]
@@ -882,9 +949,9 @@ def z_passes(depth: float, pass_depth: float) -> List[float]:
     return [-round(total * i / n, 3) for i in range(1, n + 1)]
 
 
-def emit_drill(lines: List[str], hx: float, hy: float, depth: float, pass_depth: float, fz: float) -> None:
+def emit_drill(lines: List[str], hx: float, hy: float, depth: float, fz: float) -> None:
     lines.extend([f"G0 X{hx:.3f} Y{hy:.3f} Z10.000", "G0 Z2.000"])
-    lines.extend(f"G1 Z{z:.3f} F{fz:.0f}" for z in z_passes(depth, pass_depth))
+    lines.append(f"G1 Z{-abs(depth):.3f} F{fz:.0f}")
     lines.append("G0 Z10.000")
 
 
@@ -921,14 +988,21 @@ def emit_pocket_circle_offset(lines: List[str], hx: float, hy: float, hr: float,
         radii.reverse()
     segs, sign_dir = 36, (1.0 if str(direction).upper() != "CW" else -1.0)
     lines.append(f"G0 X{hx + radii[0]:.3f} Y{hy:.3f} Z10.000")
+    prev_z = 0.0
     for z_val in z_passes(depth, pass_depth):
-        lines.append(f"G1 Z{z_val:.3f} F{fz:.0f}")
+        if not spiral_entry:
+            lines.append(f"G1 Z{z_val:.3f} F{fz:.0f}")
         for idx, rad in enumerate(radii):
             if idx > 0:
                 lines.append(f"G1 X{hx + rad:.3f} Y{hy:.3f} F{fxy:.0f}")
             for k in range(1, segs + 1):
                 ang = sign_dir * 2.0 * math.pi * k / segs
-                lines.append(f"G1 X{hx + rad * math.cos(ang):.3f} Y{hy + rad * math.sin(ang):.3f} F{fxy:.0f}")
+                if spiral_entry and idx == 0:
+                    z = prev_z + (z_val - prev_z) * (k / segs)
+                    lines.append(f"G1 X{hx + rad * math.cos(ang):.3f} Y{hy + rad * math.sin(ang):.3f} Z{z:.3f} F{fxy:.0f}")
+                else:
+                    lines.append(f"G1 X{hx + rad * math.cos(ang):.3f} Y{hy + rad * math.sin(ang):.3f} F{fxy:.0f}")
+        prev_z = z_val
     lines.append("G0 Z10.000")
 
 
@@ -950,12 +1024,21 @@ def emit_pocket_offset(lines: List[str], pts: List[Point2D], cutter_r: float, de
     if (pocket_start or "inside").lower() == "inside":
         loops.reverse()
     lines.append(f"G0 X{loops[0][0][0]:.3f} Y{loops[0][0][1]:.3f} Z10.000")
+    prev_z = 0.0
     for z in z_passes(depth, pass_depth):
-        lines.append(f"G1 Z{z:.3f} F{fz:.0f}")
-        for loop in loops:
+        if not spiral_entry:
+            lines.append(f"G1 Z{z:.3f} F{fz:.0f}")
+        for loop_idx, loop in enumerate(loops):
+            if spiral_entry and loop_idx == 0:
+                loop_points = loop[1:] + [loop[0]]
+                for point_idx, (x, y) in enumerate(loop_points, start=1):
+                    ramp_z = prev_z + (z - prev_z) * (point_idx / len(loop_points))
+                    lines.append(f"G1 X{x:.3f} Y{y:.3f} Z{ramp_z:.3f} F{fxy:.0f}")
+                continue
             lines.append(f"G1 X{loop[0][0]:.3f} Y{loop[0][1]:.3f} F{fxy:.0f}")
             lines.extend(f"G1 X{x:.3f} Y{y:.3f} F{fxy:.0f}" for x, y in loop[1:])
             lines.append(f"G1 X{loop[0][0]:.3f} Y{loop[0][1]:.3f} F{fxy:.0f}")
+        prev_z = z
     lines.append("G0 Z10.000")
 
 
@@ -963,7 +1046,7 @@ def generate_gcode_service(job: GCodeJobDTO) -> GCodeResultDTO:
     sheet, sw, sh = job.sheet, job.sheet.sheet_w, job.sheet.sheet_h
     cutter_r, origin = job.cutter_d / 2.0, job.origin
     warnings: List[str] = []
-    lines = ["G90", "G49", f"(SHEET {sheet.id} {sw:.1f}x{sh:.1f} ORIGIN {origin} CUTTER D={job.cutter_d:.2f})", "M3 S18000", "G0 Z10.000"]
+    lines = ["%", "G90", "G49", f"(SHEET {sheet.id} {sw:.1f}x{sh:.1f} ORIGIN {origin} CUTTER D={job.cutter_d:.2f})", "M3 S18000", "G0 Z10.000"]
 
     for p in job.ordered_parts:
         for lay, hx_raw, hy_raw, hr in p.holes:
@@ -975,7 +1058,7 @@ def generate_gcode_service(job: GCodeJobDTO) -> GCodeResultDTO:
             hx, hy = apply_origin(hx_raw, hy_raw, sw, sh, origin)
             args = (rule["depth"], rule["pass_depth"], rule["feed_z"])
             if rule["strategy"] == "drill":
-                emit_drill(lines, hx, hy, *args)
+                emit_drill(lines, hx, hy, rule["depth"], rule["feed_z"])
             elif rule["strategy"] == "pocket_offset":
                 emit_pocket_circle_offset(lines, hx, hy, hr, cutter_r, *args, rule["feed_xy"], rule["direction"], rule["stepover_pct"], rule["allowance"], rule["pocket_start"], rule["spiral_entry"])
             elif rule["strategy"] == "contour_out":
@@ -998,28 +1081,37 @@ def generate_gcode_service(job: GCodeJobDTO) -> GCodeResultDTO:
                     continue
                 if rule["strategy"] == "drill":
                     hx, hy = apply_origin(sum(x for x, _ in pts) / len(pts), sum(y for _, y in pts) / len(pts), sw, sh, origin)
-                    emit_drill(lines, hx, hy, rule["depth"], rule["pass_depth"], rule["feed_z"])
+                    emit_drill(lines, hx, hy, rule["depth"], rule["feed_z"])
                     continue
                 if rule["strategy"] == "pocket_offset":
                     emit_pocket_offset(lines, [apply_origin(x, y, sw, sh, origin) for x, y in pts], cutter_r, rule["depth"], rule["pass_depth"], rule["feed_z"], rule["feed_xy"], rule["direction"], rule["stepover_pct"], rule["allowance"], rule["pocket_start"], rule["spiral_entry"])
                     continue
                 pts_dir = set_poly_direction(list(pts), rule["direction"])
                 pts_off = offset_poly_outward(pts_dir, max(0.0, cutter_r - rule["allowance"]), 1.45) if rule["strategy"] == "contour_out" else offset_poly_outward(pts_dir, -max(0.0, cutter_r + rule["allowance"]))
-                if ep:
+                if ep and outer_filter:
                     pts_off = rotate_poly_to_nearest(pts_off, ep)
                 pts_final = [apply_origin(x, y, sw, sh, origin) for x, y in pts_off]
                 sx, sy = pts_final[0]
                 lines.extend([f"G0 X{sx:.3f} Y{sy:.3f}", "G0 Z2.000"])
+                prev_z = 0.0
                 for z in z_passes(rule["depth"], rule["pass_depth"]):
-                    lines.append(f"G1 Z{z:.3f} F{rule['feed_z']:.0f}")
-                    lines.extend(f"G1 X{x:.3f} Y{y:.3f} F{rule['feed_xy']:.0f}" for x, y in pts_final[1:])
-                    lines.append(f"G1 X{sx:.3f} Y{sy:.3f} F{rule['feed_xy']:.0f}")
+                    if rule["spiral_entry"]:
+                        contour_points = pts_final[1:] + [pts_final[0]]
+                        for point_idx, (x, y) in enumerate(contour_points, start=1):
+                            ramp_z = prev_z + (z - prev_z) * (point_idx / len(contour_points))
+                            lines.append(f"G1 X{x:.3f} Y{y:.3f} Z{ramp_z:.3f} F{rule['feed_xy']:.0f}")
+                    else:
+                        lines.append(f"G1 Z{z:.3f} F{rule['feed_z']:.0f}")
+                        lines.extend(f"G1 X{x:.3f} Y{y:.3f} F{rule['feed_xy']:.0f}" for x, y in pts_final[1:])
+                        lines.append(f"G1 X{sx:.3f} Y{sy:.3f} F{rule['feed_xy']:.0f}")
+                    prev_z = z
                 lines.append("G0 Z10.000")
 
     _emit_contours(False)
     _emit_contours(True)
-    lines.extend(["G0 Z10.000", "G0 X0.000 Y0.000", "M05", "M02"])
-    return GCodeResultDTO(make_short_nc_name(sheet), tuple(lines), tuple(warnings))
+    lines.extend(["G0 Z10.000", "G0 X0.000 Y0.000", "M05", "M02", "%"])
+    numbered_lines = ("%",) + tuple(f"N{number} {line}" for number, line in enumerate(lines[1:-1])) + ("%",)
+    return GCodeResultDTO(make_short_nc_name(sheet), numbered_lines, tuple(warnings))
 
 
 # ==============================================================================
@@ -1106,12 +1198,14 @@ def _draw_one_label_on_canvas(draw: ImageDraw.ImageDraw, img: Image.Image, rect:
     back_tag = " | ОБОРОТ" if target.back_source else ""
     tag = " [ОСТ]" if sheet.is_remnant else ""
     if orientation == "landscape" or compact:
-        map_w = int(w * (0.32 if not compact else 0.30))
+        sketch_scale = max(0.5, min(1.8, float(cfg.get("sketch_scale", 1.0))))
+        map_w = int(w * max(0.18, min(0.58, (0.32 if not compact else 0.30) * sketch_scale)))
         _draw_sheet_sketch(draw, (x0 + pad, y0 + pad, x0 + pad + map_w, y1 - pad), sheet, target, bool(cfg.get("show_edges", True)))
         tx, max_tw = x0 + pad * 2 + map_w, max(40, x1 - (x0 + pad * 2 + map_w) - pad)
-        f_title = _load_ttf(max(16, int(h * (0.11 if not compact else 0.13))), True)
-        f_size = _load_ttf(max(14, int(h * (0.085 if not compact else 0.10))), True)
-        f_body = _load_ttf(max(12, int(h * (0.072 if not compact else 0.085))), False)
+        text_scale = max(0.6, min(1.8, float(cfg.get("text_scale", 1.0))))
+        f_title = _load_ttf(max(8, int(max(16, int(h * (0.11 if not compact else 0.13))) * text_scale)), True)
+        f_size = _load_ttf(max(8, int(max(14, int(h * (0.085 if not compact else 0.10))) * text_scale)), True)
+        f_body = _load_ttf(max(8, int(max(12, int(h * (0.072 if not compact else 0.085))) * text_scale)), False)
         ty = y0 + pad + (0 if compact else int(h * 0.04))
         for ln in _wrap_text(draw, f"#{idx} {target.label}{tag}", f_title, max_tw)[:2]:
             draw.text((tx, ty), ln, fill=0, font=f_title)
@@ -1125,10 +1219,12 @@ def _draw_one_label_on_canvas(draw: ImageDraw.ImageDraw, img: Image.Image, rect:
                 draw.text((tx, ty), ln, fill=0, font=f_size)
                 ty += int(f_size.size * 1.18)
     else:
-        sketch_h = int(h * 0.48)
+        sketch_scale = max(0.5, min(1.8, float(cfg.get("sketch_scale", 1.0))))
+        sketch_h = int(h * max(0.25, min(0.68, 0.48 * sketch_scale)))
         _draw_sheet_sketch(draw, (x0 + pad * 2, y0 + pad * 2, x1 - pad * 2, y0 + pad + sketch_h), sheet, target, bool(cfg.get("show_edges", True)))
         tx, ty, max_tw = x0 + pad * 2, y0 + pad * 2 + sketch_h, max(40, w - pad * 4)
-        f_title, f_size, f_body = _load_ttf(max(18, int(w * 0.085)), True), _load_ttf(max(16, int(w * 0.068)), True), _load_ttf(max(14, int(w * 0.058)), False)
+        text_scale = max(0.6, min(1.8, float(cfg.get("text_scale", 1.0))))
+        f_title, f_size, f_body = _load_ttf(max(8, int(max(18, int(w * 0.085)) * text_scale)), True), _load_ttf(max(8, int(max(16, int(w * 0.068)) * text_scale)), True), _load_ttf(max(8, int(max(14, int(w * 0.058)) * text_scale)), False)
         for ln in _wrap_text(draw, f"#{idx} {target.label}{tag}", f_title, max_tw)[:2]:
             draw.text((tx, ty), ln, fill=0, font=f_title)
             ty += int(f_title.size * 1.18)
@@ -1145,7 +1241,8 @@ def _draw_one_label_on_canvas(draw: ImageDraw.ImageDraw, img: Image.Image, rect:
         logo = find_logo_pil()
         if logo is not None:
             lc = logo.copy()
-            lc.thumbnail((int(w * (0.24 if not compact else 0.18)), int(h * (0.12 if not compact else 0.22))))
+            logo_scale = max(0.4, min(2.0, float(cfg.get("logo_scale", 1.0))))
+            lc.thumbnail((int(w * (0.24 if not compact else 0.18) * logo_scale), int(h * (0.12 if not compact else 0.22) * logo_scale)))
             logo_l = lc.point(lambda px: 0 if px < 160 else 255, "L")
             img.paste(logo_l, (x1 - pad - 4 - logo_l.width, y1 - pad - 4 - logo_l.height))
 
@@ -1173,13 +1270,14 @@ def render_two_up_thermal_image(sheet: SheetDTO, pair: List[Tuple[int, PlacedPar
     w_px, h_px = max(120, int(round(float(cfg.get("label_w_mm", 75.0)) * dpmm))), max(100, int(round(float(cfg.get("label_h_mm", 120.0)) * dpmm)))
     img = Image.new("L", (w_px, h_px), 255)
     draw = ImageDraw.Draw(img)
-    half_h, gap = h_px // 2, max(4, int(round(1.0 * dpmm)))
+    half_h = h_px // 2
+    gap = max(2, min(h_px // 2 - 4, int(round(float(cfg.get("gap_mm", 2.0)) * dpmm))))
     if len(pair) >= 1:
-        _draw_one_label_on_canvas(draw, img, (0, 0, w_px, half_h - gap), sheet, pair[0][1], pair[0][0], cfg, "landscape", True)
+        _draw_one_label_on_canvas(draw, img, (0, 0, w_px, half_h - gap // 2), sheet, pair[0][1], pair[0][0], cfg, "landscape", True)
     for x in range(0, w_px, max(6, int(round(2.0 * dpmm))) * 2):
         draw.line([(x, half_h), (min(w_px, x + max(6, int(round(2.0 * dpmm)))), half_h)], fill=0, width=1)
     if len(pair) >= 2:
-        _draw_one_label_on_canvas(draw, img, (0, half_h + gap, w_px, h_px), sheet, pair[1][1], pair[1][0], cfg, "landscape", True)
+        _draw_one_label_on_canvas(draw, img, (0, half_h + (gap + 1) // 2, w_px, h_px), sheet, pair[1][1], pair[1][0], cfg, "landscape", True)
     rot = int(cfg.get("rotate", 0)) % 360
     if rot in (90, 180, 270):
         img = img.rotate(rot, expand=True)
@@ -1254,9 +1352,15 @@ def export_labels_bw_png(job: LabelJobDTO, out_path: Path, cols: int = 3) -> Non
 
 
 def export_thermal_labels_png(job: LabelJobDTO, out_path: Path) -> None:
+    canvas = render_thermal_labels_image(job)
+    if canvas is not None:
+        canvas.save(str(out_path))
+
+
+def render_thermal_labels_image(job: LabelJobDTO) -> Optional[Image.Image]:
     parts = resolve_ordered_parts(job.sheet, [p.uid for p in job.ordered_parts], job.selected_uids)
     if not parts:
-        return
+        return None
     cfg = job.config
     layout_mode = str(cfg.get("layout_mode", "two_up"))
     indexed = list(enumerate(parts, start=1))
@@ -1266,7 +1370,7 @@ def export_thermal_labels_png(job: LabelJobDTO, out_path: Path) -> None:
     for im in imgs:
         canvas.paste(im.convert("1"), (0, y))
         y += im.height + 16
-    canvas.save(str(out_path))
+    return canvas
 
 
 # ==============================================================================
@@ -1303,6 +1407,82 @@ class AppState:
 
 
 STATE = AppState()
+NESTING_OPTIMIZER_LOCK = threading.Lock()
+NESTING_OPTIMIZER = {
+    "generation": 0,
+    "running": False,
+    "stop_requested": False,
+    "iteration": 0,
+    "best_iteration": 0,
+    "best_score": None,
+    "best": None,
+    "config": None,
+    "error": "",
+}
+
+
+def _nesting_quality(sheets: Sequence[SheetDTO], margin: float, part_gap: float) -> Tuple[float, ...]:
+    widths, bbox_area = [], 0.0
+    for sheet in sheets:
+        used_w = max((part.x + part.w for part in sheet.parts), default=margin) - margin + max(0.0, part_gap)
+        used_h = max((part.y + part.h for part in sheet.parts), default=margin) - margin + max(0.0, part_gap)
+        width_ratio = max(0.0, used_w) / max(1.0, sheet.sheet_w)
+        widths.append(width_ratio)
+        bbox_area += max(0.0, used_w) * max(0.0, used_h)
+    return (len(sheets), max(widths, default=0.0), sum(widths), bbox_area)
+
+
+def _nesting_optimizer_worker(cfg: NestingConfigDTO, generation: int, remnants: List[dict]) -> None:
+    try:
+        saved_profiles = load_layer_profiles()
+        prepared = prepare_nesting_sources(saved_profiles)
+        iteration = 0
+        while True:
+            with NESTING_OPTIMIZER_LOCK:
+                if NESTING_OPTIMIZER["generation"] != generation or NESTING_OPTIMIZER["stop_requested"]:
+                    break
+            iteration += 1
+            run_cfg = NestingConfigDTO(
+                cfg.sheet_w, cfg.sheet_h, cfg.cutter_d, cfg.part_gap, cfg.margin,
+                cfg.allow_rotate, cfg.use_remnants, True, iteration,
+            )
+            result = build_sheets_dto(run_cfg, remnants, saved_profiles, prepared)
+            sheets, all_layers, new_layers, saved_layers, profiles = result
+            if not sheets:
+                raise RuntimeError("Нет деталей для раскладки. Проверьте выбранные DXF-файлы.")
+            score = _nesting_quality(sheets, run_cfg.margin, run_cfg.part_gap)
+            with NESTING_OPTIMIZER_LOCK:
+                if NESTING_OPTIMIZER["generation"] != generation or NESTING_OPTIMIZER["stop_requested"]:
+                    break
+                NESTING_OPTIMIZER["iteration"] = iteration
+                if NESTING_OPTIMIZER["best_score"] is None or score < NESTING_OPTIMIZER["best_score"]:
+                    NESTING_OPTIMIZER["best_score"] = score
+                    NESTING_OPTIMIZER["best_iteration"] = iteration
+                    NESTING_OPTIMIZER["best"] = result
+            time.sleep(0.03)
+    except Exception as exc:
+        with NESTING_OPTIMIZER_LOCK:
+            if NESTING_OPTIMIZER["generation"] == generation:
+                NESTING_OPTIMIZER["error"] = str(exc)
+    finally:
+        with NESTING_OPTIMIZER_LOCK:
+            if NESTING_OPTIMIZER["generation"] == generation:
+                NESTING_OPTIMIZER["running"] = False
+
+
+def _request_nesting_stop() -> None:
+    with NESTING_OPTIMIZER_LOCK:
+        if NESTING_OPTIMIZER["running"]:
+            NESTING_OPTIMIZER["stop_requested"] = True
+
+
+def _cancel_nesting_for_layout_refresh() -> None:
+    with NESTING_OPTIMIZER_LOCK:
+        NESTING_OPTIMIZER["stop_requested"] = True
+        NESTING_OPTIMIZER["best"] = None
+        NESTING_OPTIMIZER["best_score"] = None
+        NESTING_OPTIMIZER["best_iteration"] = 0
+        NESTING_OPTIMIZER["config"] = None
 
 
 def _load_json(path: Path, expected_type):
@@ -1433,13 +1613,18 @@ HTML_PAGE = """<!doctype html>
   .acc-btn { width: 100%; text-align: left; display: flex; justify-content: space-between; align-items: center; font-weight: bold; }
   .scrap-cut-item { display: flex; align-items: center; gap: 6px; font-size: 11px; padding: 2px 4px; }
   .scrap-cut-item input { width: auto; margin: 0; }
+  .sheet-overview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 6px 0; }
+  .sheet-preview-card { min-width: 0; padding: 5px; background: #141922; border: 1px solid #343e50; border-radius: 5px; cursor: pointer; }
+  .sheet-preview-card.active { border-color: #3b82f6; background: #1e3a5f; }
+  .sheet-preview-card svg { display: block; width: 100%; height: 84px; background: #fff; border-radius: 3px; }
+  .sheet-preview-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10px; margin-top: 3px; }
 </style>
 </head>
 <body>
 <div class="tabs">
   <button class="tab-btn active" onclick="openTab('nest', this)">Раскрой и слои</button>
-  <button class="tab-btn" onclick="openTab('labels', this)">Бирки (печать и термо)</button>
-  <button class="tab-btn" onclick="openTab('gcode', this)">G-код (.nc)</button>
+  <button class="tab-btn" onclick="openTab('labels', this)">Бирка</button>
+  <button class="tab-btn" onclick="openTab('gcode', this)">G-код (.cnc)</button>
 </div>
 <div id="tab-nest" class="tab-panel active">
   <div class="sidebar">
@@ -1466,12 +1651,31 @@ HTML_PAGE = """<!doctype html>
       <label class="checkbox-row"><input id="useRemnants" type="checkbox" checked onchange="scheduleAutoReload()"><span>Использовать сохранённые остатки в раскрое</span></label>
       <label class="checkbox-row"><input id="grainLockY" type="checkbox" onchange="scheduleAutoReload()"><span>Текстура по Y (запретить поворот на 90°)</span></label>
     </div>
+    <h3>Папка DXF и файлы</h3>
+    <div class="grid2">
+      <button class="primary" onclick="chooseDxfFolder()">Выбрать папку DXF</button>
+      <button onclick="refreshDxfFiles()">Обновить файлы</button>
+    </div>
+    <button onclick="openFolder('dxf')">Открыть выбранную папку DXF</button>
+    <div id="dxfFolderPath" class="hint"></div>
+    <div id="dxfFilesList" class="scrap-cut-list"></div>
+    <div class="grid2">
+      <button onclick="selectAllDxfFiles(true)">Выбрать все</button>
+      <button onclick="selectAllDxfFiles(false)">Снять все</button>
+    </div>
     <div class="grid2">
       <button class="primary" onclick="reloadSheets(false, false)">Обновить DXF</button>
-      <button class="success" onclick="reloadSheets(true, true)">Уплотнить (авто-пересчёт)</button>
+      <button class="success" onclick="reloadSheets(true, true)">Другой вариант раскладки</button>
     </div>
+    <h3>Непрерывная оптимизация</h3>
+    <div class="grid2">
+      <button id="nestingStartBtn" class="success" onclick="startNestingOptimization()">Старт</button>
+      <button id="nestingStopBtn" class="danger" onclick="stopNestingOptimization()" disabled>Стоп</button>
+    </div>
+    <div id="nestingStatus" class="hint">Оптимизация выключена</div>
     <label class="hint">Текущий лист / остаток / дорезка</label>
     <select id="sheetSelect"></select>
+    <div id="sheetOverview" class="sheet-overview"></div>
     <button class="success" onclick="saveCurrentRemnant()">Сохранить свободный остаток листа</button>
     <div id="remnantsInfo" class="hint"></div>
     <div class="scrap-box">
@@ -1491,9 +1695,10 @@ HTML_PAGE = """<!doctype html>
         <input id="cutNumberInput" type="text" placeholder="напр. 79 или 79_3#1" oninput="updateCutDropdown()">
         <div style="display:flex; gap:4px;"><select id="cutDropdown" style="flex:1;"></select><button style="width:auto; padding:6px 10px;" class="cutmode" onclick="addCutPartByNumber()">+</button></div>
         <div id="cutPartsList" class="scrap-cut-list"></div>
+        <button onclick="clearCutQueue()">Очистить список порезанного</button>
         <div id="cutSheetsList" class="scrap-cut-list"></div>
       </div>
-      <button class="success" style="margin-top:8px;" onclick="repackScrapIntoOtherSheets()">Перераскрой в остальные листы</button>
+      <button class="success" style="margin-top:8px;" onclick="repackScrapIntoOtherSheets()">Перераскладка</button>
       <div id="scrapHint" class="hint" style="margin-top:4px;"></div>
     </div>
     <h4>Слои и стратегии</h4>
@@ -1501,7 +1706,7 @@ HTML_PAGE = """<!doctype html>
     <button class="toggle-saved" id="toggleSavedBtn" onclick="toggleSavedLayers()">Показать сохранённые слои (0)</button>
     <div id="savedLayersBox" class="hidden-box"></div>
     <button class="primary" onclick="saveLayers()">Сохранить настройки слоёв</button>
-    <h4>Порядок контуров</h4>
+    <h4>Порядок контуров (FK)</h4>
     <button onclick="autoFillRemaining()">Добавить остальные по порядку</button>
     <button class="danger" onclick="clearOrder()">Очистить номера и врезки</button>
     <button class="primary" onclick="exportNC()">Сформировать G-код, DXF и бирки</button>
@@ -1516,31 +1721,34 @@ HTML_PAGE = """<!doctype html>
       <strong style="font-size:12px; color:#93c5fd;">Xprinter 420B и параметры бирки</strong>
       <select id="printerSelect"></select>
       <button onclick="loadPrinters()">Обновить принтеры</button>
-      <select id="tpLayout">
+      <select id="tpLayout" onchange="scheduleLabelPreview()">
         <option value="portrait">Книжный (75×120 мм)</option>
         <option value="landscape">Альбомный (поворот на 90°)</option>
-        <option value="two_up" selected>2 бирки на 1 этикетку</option>
+        <option value="two_up" selected>2 бирки на этикетке 75×120 мм</option>
       </select>
       <div class="grid2">
-        <div><label class="hint">Ширина (мм)</label><input id="tpW" type="number" step="0.5" value="75"></div>
-        <div><label class="hint">Высота (мм)</label><input id="tpH" type="number" step="0.5" value="120"></div>
-        <div><label class="hint">Зазор GAP (мм)</label><input id="tpGap" type="number" step="0.5" value="2"></div>
-        <div><label class="hint">DPI</label><select id="tpDpi"><option value="203" selected>203</option><option value="300">300</option></select></div>
+        <div><label class="hint">Ширина этикетки (мм)</label><input id="tpW" type="number" min="20" step="0.5" value="75" oninput="scheduleLabelPreview()"></div>
+        <div><label class="hint">Высота этикетки (мм)</label><input id="tpH" type="number" min="20" step="0.5" value="120" oninput="scheduleLabelPreview()"></div>
+        <div><label class="hint">Зазор GAP (мм)</label><input id="tpGap" type="number" step="0.5" value="2" oninput="scheduleLabelPreview()"></div>
+        <div><label class="hint">DPI</label><select id="tpDpi" onchange="scheduleLabelPreview()"><option value="203" selected>203</option><option value="300">300</option></select></div>
         <div><label class="hint">Скорость</label><input id="tpSpeed" type="number" min="1" max="6" value="4"></div>
         <div><label class="hint">Плотность</label><input id="tpDensity" type="number" min="0" max="15" value="10"></div>
         <div><label class="hint">Сдвиг X</label><input id="tpOffsetX" type="number" step="0.5" value="0"></div>
         <div><label class="hint">Сдвиг Y</label><input id="tpOffsetY" type="number" step="0.5" value="0"></div>
-        <div><label class="hint">Поворот</label><select id="tpRotate"><option value="0">0°</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select></div>
+        <div><label class="hint">Поворот</label><select id="tpRotate" onchange="scheduleLabelPreview()"><option value="0">0°</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select></div>
         <div><label class="hint">Копий</label><input id="tpCopies" type="number" min="1" value="1"></div>
       </div>
+      <div><label class="hint">Размер текста: <span id="tpTextScaleValue">100%</span></label><input id="tpTextScale" type="range" min="70" max="150" step="5" value="100" oninput="updateLabelScaleValue('tpTextScale','tpTextScaleValue');scheduleLabelPreview()"></div>
+      <div><label class="hint">Размер эскиза: <span id="tpSketchScaleValue">100%</span></label><input id="tpSketchScale" type="range" min="60" max="160" step="5" value="100" oninput="updateLabelScaleValue('tpSketchScale','tpSketchScaleValue');scheduleLabelPreview()"></div>
+      <div><label class="hint">Размер логотипа: <span id="tpLogoScaleValue">100%</span></label><input id="tpLogoScale" type="range" min="50" max="180" step="5" value="100" oninput="updateLabelScaleValue('tpLogoScale','tpLogoScaleValue');scheduleLabelPreview()"></div>
       <div class="grid2">
-        <label class="checkbox-row"><input id="labelLogo" type="checkbox" checked><span>Лого</span></label>
-        <label class="checkbox-row"><input id="labelEdges" type="checkbox" checked><span>Кромка</span></label>
+        <label class="checkbox-row"><input id="labelLogo" type="checkbox" checked onchange="scheduleLabelPreview()"><span>Лого</span></label>
+        <label class="checkbox-row"><input id="labelEdges" type="checkbox" checked onchange="scheduleLabelPreview()"><span>Кромка</span></label>
       </div>
       <button onclick="savePrinterSettings()">Сохранить настройки Xprinter</button>
-      <button class="primary" onclick="rebuildCurrentLabel()">Сформировать предпросмотр</button>
-      <button class="success" onclick="printThermalDirect(false)">Печать всех бирок листа</button>
-      <button class="warn" onclick="printThermalDirect(true)">Печать только выбранных</button>
+      <button class="primary" onclick="previewThermalLabels()">Обновить предпросмотр</button>
+      <button class="success" onclick="printThermalDirect(true)">Печать бирок из предпросмотра</button>
+      <button onclick="openFolder('labels')">Открыть папку бирок</button>
       <div id="printerStatus" class="hint"></div>
       <div id="labelPartsList" class="part-pick-list"></div>
     </div>
@@ -1550,14 +1758,15 @@ HTML_PAGE = """<!doctype html>
   <div class="main">
     <div class="toolbar">
       <a id="downloadLabelLink" href="#" download style="display:none"><button type="button">Скачать PNG</button></a>
+      <span id="labelPreviewSize" class="hint"></span>
     </div>
     <img id="labelPreview" class="label-preview" style="display:none">
-    <div id="labelEmpty" class="hint">Сформируйте бирки во вкладке «Раскрой и слои».</div>
+    <div id="labelEmpty" class="hint">Выберите лист во вкладке «Раскрой и слои», затем настройте и просмотрите макет бирки.</div>
   </div>
 </div>
 <div id="tab-gcode" class="tab-panel">
   <div class="file-list">
-    <h4>Файлы G-кода (.nc)</h4>
+    <h4>Файлы G-кода (.cnc)</h4>
     <div id="gcodeList"></div>
   </div>
   <div class="main" style="align-items:stretch; justify-content:flex-start;">
@@ -1566,9 +1775,10 @@ HTML_PAGE = """<!doctype html>
       <input id="usbCustomPath" type="text" placeholder="Путь к флешке (E:\\)">
       <button onclick="loadUsbDrives()">Найти флешку</button>
       <button class="success" onclick="sendToUsb(false)">Отправить на флешку</button>
-      <button class="success" onclick="sendToUsb(true)">Отправить все .nc</button>
+      <button class="success" onclick="sendToUsb(true)">Отправить все G-коды</button>
       <button onclick="openOutFolder()">Открыть out_ui</button>
-      <a id="downloadNcLink" href="#" download style="display:none"><button type="button">Скачать .nc</button></a>
+      <button onclick="openFolder('gcode')">Открыть папку G-кода</button>
+      <a id="downloadNcLink" href="#" download style="display:none"><button type="button">Скачать .cnc</button></a>
     </div>
     <div id="gcodeStatus" class="hint"></div>
     <textarea id="gcodeView" class="gcode-view" readonly></textarea>
@@ -1576,53 +1786,464 @@ HTML_PAGE = """<!doctype html>
 </div>
 <script>
 let sheets = [], allLayers = [], newLayersSet = new Set(), savedExpanded = false, sheetSettingsHidden = false, profiles = {}, currentSheet = null;
-let orderMap = {}, entryMap = {}, scrapItems = [], scrapMode = false, cutMode = false, scrapPanelOpen = false, cutPanelOpen = false;
-let cutSheetIds = new Set(), cutPartKeys = new Set(), currentLabelFile = '', currentGcodeFile = '', reloadTimer = null, compactVariant = 0, currentLabelMeta = null;
+let orderMap = {}, entryMap = {}, scrapItems = [], cutItems = [], scrapMode = false, cutMode = false, scrapPanelOpen = false, cutPanelOpen = false;
+let cutSheetIds = new Set(), cutPartKeys = new Set(), currentLabelFile = '', currentGcodeFile = '', reloadTimer = null, compactVariant = 0, currentLabelMeta = null, nestingPollTimer = null, nestingBestIteration = 0, nestingPollEpoch = 0;
+let selectedPartUids = new Set(), hoverNode = null, hoverNodePartUid = '', hoverPartUid = '';
 const canvas = document.getElementById('c'), ctx = canvas.getContext('2d');
 const escAttr = s => String(s ?? '').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
 function toggleSheetSettings(){ sheetSettingsHidden=!sheetSettingsHidden; document.getElementById('sheetSettingsBox').classList.toggle('hidden-box',sheetSettingsHidden); document.getElementById('toggleSheetBtn').textContent=sheetSettingsHidden?'Показать параметры листа':'Скрыть параметры листа'; }
 function scheduleAutoReload(){ if(reloadTimer) clearTimeout(reloadTimer); reloadTimer=setTimeout(()=>reloadSheets(true,false),250); }
 function syncGapWithCutter(){ const a=document.getElementById('gapAuto').checked, g=document.getElementById('partGap'); g.disabled=a; if(a) g.value=document.getElementById('cutterD').value||'4'; }
-function openTab(name,btn){ document.querySelectorAll('.tab-panel').forEach(p=>p.classList.remove('active')); document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active')); document.getElementById('tab-'+name).classList.add('active'); btn.classList.add('active'); if(name==='labels'){loadLabelsList();loadPrinters();renderLabelPartsList();} if(name==='gcode'){loadGcodeList();loadUsbDrives();} }
-function readPrinterSettingsFromUI(){ return { printer_name:document.getElementById('printerSelect').value||'', layout_mode:document.getElementById('tpLayout').value||'two_up', label_w_mm:parseFloat(document.getElementById('tpW').value)||75, label_h_mm:parseFloat(document.getElementById('tpH').value)||120, gap_mm:parseFloat(document.getElementById('tpGap').value)||2, dpi:parseInt(document.getElementById('tpDpi').value||'203',10), speed:parseInt(document.getElementById('tpSpeed').value||'4',10), density:parseInt(document.getElementById('tpDensity').value||'10',10), offset_x_mm:parseFloat(document.getElementById('tpOffsetX').value)||0, offset_y_mm:parseFloat(document.getElementById('tpOffsetY').value)||0, rotate:parseInt(document.getElementById('tpRotate').value||'0',10), direction:1, copies:parseInt(document.getElementById('tpCopies').value||'1',10), show_logo:document.getElementById('labelLogo').checked, show_edges:document.getElementById('labelEdges').checked }; }
-async function loadPrinters(){ const data=await (await fetch('/api/printers')).json(), sel=document.getElementById('printerSelect'); sel.innerHTML=''; (data.printers||[]).forEach(n=>{const o=document.createElement('option');o.value=o.textContent=n;if(n===(data.settings||{}).printer_name)o.selected=true;sel.appendChild(o);}); }
+function openTab(name,btn){ document.querySelectorAll('.tab-panel').forEach(p=>p.classList.remove('active')); document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active')); document.getElementById('tab-'+name).classList.add('active'); btn.classList.add('active'); if(name==='labels'){currentLabelMeta=null;renderLabelPartsList();loadLabelsList();loadPrinters();} if(name==='gcode'){loadGcodeList();loadUsbDrives();} }
+function updateLabelScaleValue(inputId,labelId){ document.getElementById(labelId).textContent=`${document.getElementById(inputId).value}%`; }
+let labelPreviewTimer=null, labelPreviewRequest=0;
+function scheduleLabelPreview(delay=350){ if(labelPreviewTimer)clearTimeout(labelPreviewTimer); labelPreviewTimer=setTimeout(previewThermalLabels,delay); }
+function readPrinterSettingsFromUI(){ return { printer_name:document.getElementById('printerSelect').value||'', layout_mode:document.getElementById('tpLayout').value||'two_up', label_w_mm:parseFloat(document.getElementById('tpW').value)||75, label_h_mm:parseFloat(document.getElementById('tpH').value)||120, gap_mm:parseFloat(document.getElementById('tpGap').value)||2, dpi:parseInt(document.getElementById('tpDpi').value||'203',10), speed:parseInt(document.getElementById('tpSpeed').value||'4',10), density:parseInt(document.getElementById('tpDensity').value||'10',10), offset_x_mm:parseFloat(document.getElementById('tpOffsetX').value)||0, offset_y_mm:parseFloat(document.getElementById('tpOffsetY').value)||0, rotate:parseInt(document.getElementById('tpRotate').value||'0',10), direction:1, copies:parseInt(document.getElementById('tpCopies').value||'1',10), show_logo:document.getElementById('labelLogo').checked, show_edges:document.getElementById('labelEdges').checked, text_scale:(parseFloat(document.getElementById('tpTextScale').value)||100)/100, sketch_scale:(parseFloat(document.getElementById('tpSketchScale').value)||100)/100, logo_scale:(parseFloat(document.getElementById('tpLogoScale').value)||100)/100 }; }
+async function loadPrinters(){ const data=await (await fetch('/api/printers')).json(), sel=document.getElementById('printerSelect'), cfg=data.settings||{}; sel.innerHTML=''; (data.printers||[]).forEach(n=>{const o=document.createElement('option');o.value=o.textContent=n;if(n===cfg.printer_name)o.selected=true;sel.appendChild(o);}); for(const [id,key] of [['tpLayout','layout_mode'],['tpW','label_w_mm'],['tpH','label_h_mm'],['tpGap','gap_mm'],['tpDpi','dpi'],['tpSpeed','speed'],['tpDensity','density'],['tpOffsetX','offset_x_mm'],['tpOffsetY','offset_y_mm'],['tpRotate','rotate'],['tpCopies','copies'],['tpTextScale','text_scale'],['tpSketchScale','sketch_scale'],['tpLogoScale','logo_scale']])if(cfg[key]!=null)document.getElementById(id).value=id.endsWith('Scale')?Math.round(Number(cfg[key])*100):cfg[key]; if(cfg.show_logo!=null)document.getElementById('labelLogo').checked=!!cfg.show_logo;if(cfg.show_edges!=null)document.getElementById('labelEdges').checked=!!cfg.show_edges;updateLabelScaleValue('tpTextScale','tpTextScaleValue');updateLabelScaleValue('tpSketchScale','tpSketchScaleValue');updateLabelScaleValue('tpLogoScale','tpLogoScaleValue');scheduleLabelPreview(0); }
 async function savePrinterSettings(){ const data=await (await fetch('/api/printers/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readPrinterSettingsFromUI())})).json(); document.getElementById('printerStatus').textContent=data.message||'Сохранено'; }
-function renderLabelPartsList(){ const box=document.getElementById('labelPartsList'), parts=(currentLabelMeta&&currentLabelMeta.ordered_parts)||(currentSheet&&currentSheet.parts)||[]; box.innerHTML=parts.map((p,i)=>`<div class="part-pick-item"><label><input type="checkbox" class="label-part-cb" value="${escAttr(p.uid)}" checked><span>#${i+1} ${escAttr(p.label)}</span></label><button type="button" onclick="printSingleLabelUid('${escAttr(p.uid)}')">Печать</button></div>`).join(''); }
-async function loadLabelsList(){ const files=(await (await fetch('/api/files')).json()).labels||[], box=document.getElementById('labelsList'); box.innerHTML=files.map((f,i)=>`<div class="file-item ${i===0?'active':''}" data-fname="${escAttr(f)}" onclick="selectLabel(this.dataset.fname,this)">${escAttr(f)}</div>`).join(''); if(files.length) selectLabel(files[0],box.firstChild); }
-async function selectLabel(name,el){ currentLabelFile=name; document.querySelectorAll('#labelsList .file-item').forEach(x=>x.classList.remove('active')); if(el)el.classList.add('active'); const img=document.getElementById('labelPreview'); img.src=`/api/label/${encodeURIComponent(name)}?t=${Date.now()}`; img.style.display='block'; document.getElementById('labelEmpty').style.display='none'; const dl=document.getElementById('downloadLabelLink'); dl.href=`/api/label/${encodeURIComponent(name)}?download=1`; dl.style.display='inline-block'; const m=name.match(/^labels_(?:bw|thermal)_(.+)\.png$/); if(m){ const r=await fetch(`/api/labels/meta/${encodeURIComponent(m[1])}`); if(r.ok){ currentLabelMeta=await r.json(); renderLabelPartsList(); } } }
-async function rebuildCurrentLabel(){ if(!currentLabelFile)return; const part_uids=Array.from(document.querySelectorAll('.label-part-cb:checked')).map(cb=>cb.value), cfg=readPrinterSettingsFromUI(); const res=await fetch('/api/labels/rebuild',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:currentLabelFile,mode:'thermal',layout_mode:cfg.layout_mode,thermal_w:cfg.label_w_mm,thermal_h:cfg.label_h_mm,thermal_dpi:cfg.dpi,show_logo:cfg.show_logo,show_edges:cfg.show_edges,part_uids:part_uids.length?part_uids:null})}); const data=await res.json(); if(res.ok){ await loadLabelsList(); selectLabel(data.filename||currentLabelFile,null); } document.getElementById('printerStatus').textContent=data.message||'Готово'; }
-async function printThermalDirect(selectedOnly){ const sid=(currentLabelFile.match(/^labels_(?:bw|thermal)_(.+)\.png$/)?.[1])||(currentSheet?.id||''); if(!sid)return; const part_uids=selectedOnly?Array.from(document.querySelectorAll('.label-part-cb:checked')).map(cb=>cb.value):null; const data=await (await fetch('/api/labels/print_thermal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sheet_id:sid,part_uids,settings:readPrinterSettingsFromUI()})})).json(); document.getElementById('printerStatus').textContent=data.message||'Готово'; }
+function renderLabelPartsList(){ const box=document.getElementById('labelPartsList'), parts=(currentSheet&&currentSheet.parts)||[]; box.innerHTML=parts.map((p,i)=>`<div class="part-pick-item"><label><input type="checkbox" class="label-part-cb" value="${escAttr(p.uid)}" checked onchange="scheduleLabelPreview()"><span>#${i+1} ${escAttr(p.label)}</span></label></div>`).join(''); }
+async function loadLabelsList(){ const files=(await (await fetch('/api/files')).json()).labels||[], box=document.getElementById('labelsList'); box.innerHTML=files.map(f=>`<div class="file-item" data-fname="${escAttr(f)}"><span onclick="selectLabel(this.parentElement.dataset.fname,this.parentElement)">${escAttr(f)}</span><button type="button" class="danger" style="width:auto;margin-left:6px;padding:2px 7px" onclick="deleteLabel(this.parentElement.dataset.fname)">Удалить</button></div>`).join(''); }
+async function deleteLabel(name){ if(!confirm('Удалить сформированную бирку?'))return; const res=await fetch(`/api/label/${encodeURIComponent(name).replace(/%2F/g,'/')}`,{method:'DELETE'}); if(res.ok){ if(currentLabelFile===name){currentLabelFile='';document.getElementById('labelPreview').style.display='none';document.getElementById('labelEmpty').style.display='block';} await loadLabelsList(); } }
+async function selectLabel(name,el){ currentLabelFile=name; document.querySelectorAll('#labelsList .file-item').forEach(x=>x.classList.remove('active')); if(el)el.classList.add('active'); const img=document.getElementById('labelPreview'); img.src=`/api/label/${encodeURIComponent(name).replace(/%2F/g,'/') }?t=${Date.now()}`; img.style.display='block'; document.getElementById('labelEmpty').style.display='none'; const dl=document.getElementById('downloadLabelLink'); dl.href=`/api/label/${encodeURIComponent(name).replace(/%2F/g,'/') }?download=1`; dl.style.display='inline-block'; const base=name.split('/').pop(); const m=base.match(/^labels_(?:bw|thermal)_(.+)\.png$/)||base.match(/^labels_thermal_preview_(.+)\.png$/); if(m){ const r=await fetch(`/api/labels/meta/${encodeURIComponent(m[1])}`); if(r.ok){ currentLabelMeta=await r.json(); renderLabelPartsList(); } } }
+async function previewThermalLabels(){
+  const status=document.getElementById('printerStatus'),sid=currentSheet?.id;
+  if(!sid){status.textContent='Сначала выберите лист во вкладке раскроя';return false;}
+  const part_uids=Array.from(document.querySelectorAll('.label-part-cb:checked')).map(cb=>cb.value);
+  if(!part_uids.length){status.textContent='Отметьте хотя бы одну деталь для предпросмотра';return false;}
+  const requestId=++labelPreviewRequest;
+  status.textContent='Обновляю предпросмотр…';
+  const res=await fetch('/api/labels/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sheet_id:sid,part_uids,settings:readPrinterSettingsFromUI()})});
+  if(requestId!==labelPreviewRequest)return false;
+  if(!res.ok){const data=await res.json();status.textContent=data.message||'Не удалось сформировать предпросмотр';return false;}
+  const data=await res.json();
+  currentLabelFile=data.filename;
+  const img=document.getElementById('labelPreview');
+  img.src=`/api/label/${encodeURIComponent(data.filename)}?t=${Date.now()}`;
+  img.style.display='block';
+  document.getElementById('labelEmpty').style.display='none';
+  const dl=document.getElementById('downloadLabelLink');
+  dl.href=`/api/label/${encodeURIComponent(data.filename)}?download=1`;
+  dl.style.display='inline-block';
+  const cfg=readPrinterSettingsFromUI();
+  document.getElementById('labelPreviewSize').textContent=`Этикетка ${cfg.label_w_mm}×${cfg.label_h_mm} мм · ${cfg.layout_mode==='two_up'?'2 бирки на этикетке':''} · ${cfg.dpi} DPI`;
+  status.textContent='Предпросмотр обновлён — на печать пойдут отмеченные бирки.';
+  return true;
+}
+async function printThermalDirect(){
+  if(!await previewThermalLabels())return;
+  const sid=currentSheet.id;
+  const part_uids=Array.from(document.querySelectorAll('.label-part-cb:checked')).map(cb=>cb.value);
+  const data=await(await fetch('/api/labels/print_thermal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sheet_id:sid,part_uids,settings:readPrinterSettingsFromUI()})})).json();
+  document.getElementById('printerStatus').textContent=data.message||'Готово';
+}
 async function printSingleLabelUid(uid){ const sid=(currentLabelFile.match(/^labels_(?:bw|thermal)_(.+)\.png$/)?.[1])||(currentSheet?.id||''); if(!sid)return; const data=await (await fetch('/api/labels/print_thermal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sheet_id:sid,part_uids:[uid],settings:readPrinterSettingsFromUI()})})).json(); document.getElementById('printerStatus').textContent=data.message||'Готово'; }
 async function loadGcodeList(){ const files=(await (await fetch('/api/files')).json()).gcode||[], box=document.getElementById('gcodeList'); box.innerHTML=files.map((f,i)=>`<div class="file-item ${i===0?'active':''}" data-fname="${escAttr(f)}" onclick="selectGcode(this.dataset.fname,this)">${escAttr(f)}</div>`).join(''); if(files.length) selectGcode(files[0],box.firstChild); }
 async function selectGcode(name,el){ currentGcodeFile=name; document.querySelectorAll('#gcodeList .file-item').forEach(x=>x.classList.remove('active')); if(el)el.classList.add('active'); document.getElementById('gcodeView').value=await (await fetch(`/api/gcode/${encodeURIComponent(name)}`)).text(); const dl=document.getElementById('downloadNcLink'); dl.href=`/api/gcode/${encodeURIComponent(name)}?download=1`; dl.style.display='inline-block'; }
 async function loadUsbDrives(){ const drives=(await (await fetch('/api/usb')).json()).drives||[], sel=document.getElementById('usbSelect'); sel.innerHTML=''; drives.forEach(d=>{const o=document.createElement('option');o.value=o.textContent=d;sel.appendChild(o);}); }
 async function sendToUsb(allFiles){ const drive=document.getElementById('usbCustomPath').value.trim()||document.getElementById('usbSelect').value; if(!drive)return; const data=await (await fetch('/api/gcode/send_usb',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target_dir:drive,filename:currentGcodeFile,all_files:allFiles})})).json(); document.getElementById('gcodeStatus').textContent=data.message||'Готово'; }
 async function openOutFolder(){ await fetch('/api/open_out',{method:'POST'}); }
-function toggleScrapPanel(){ scrapPanelOpen=!scrapPanelOpen; scrapMode=scrapPanelOpen; if(scrapMode){cutMode=false;cutPanelOpen=false;} document.getElementById('scrapPanel').classList.toggle('open',scrapPanelOpen); document.getElementById('cutPanel').classList.toggle('open',cutPanelOpen); updateScrapDropdown(); renderScrapList(); draw(); }
-function toggleCutPanel(){ cutPanelOpen=!cutPanelOpen; cutMode=cutPanelOpen; if(cutMode){scrapMode=false;scrapPanelOpen=false;} document.getElementById('cutPanel').classList.toggle('open',cutPanelOpen); document.getElementById('scrapPanel').classList.toggle('open',scrapPanelOpen); updateCutDropdown(); renderCutLists(); draw(); }
-function updateScrapDropdown(){ const q=(document.getElementById('scrapNumberInput').value||'').trim().toLowerCase(), sel=document.getElementById('scrapDropdown'), m=[]; sheets.forEach(s=>(s.parts||[]).forEach(p=>{const k=`${s.id}::${p.uid}`; if(!q||p.label.toLowerCase().includes(q))m.push({k,t:`${p.label} (лист ${s.sheet_idx})`});})); sel.innerHTML=m.slice(0,80).map(x=>`<option value="${escAttr(x.k)}">${escAttr(x.t)}</option>`).join(''); }
+async function openFolder(kind){ await fetch('/api/open_folder',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind,sheet_id:currentSheet?.id||''})}); }
+function toggleScrapPanel(){ scrapPanelOpen=!scrapPanelOpen; scrapMode=scrapPanelOpen; if(scrapMode){cutMode=false;cutPanelOpen=false;} document.getElementById('scrapModeBtn').classList.toggle('active',scrapMode); document.getElementById('cutModeBtn').classList.toggle('active',cutMode); document.getElementById('scrapPanel').classList.toggle('open',scrapPanelOpen); document.getElementById('cutPanel').classList.toggle('open',cutPanelOpen); updateScrapDropdown(); renderScrapList(); draw(); }
+function toggleCutPanel(){ cutPanelOpen=!cutPanelOpen; cutMode=cutPanelOpen; if(cutMode){scrapMode=false;scrapPanelOpen=false;} document.getElementById('scrapModeBtn').classList.toggle('active',scrapMode); document.getElementById('cutModeBtn').classList.toggle('active',cutMode); document.getElementById('scrapPanel').classList.toggle('open',scrapPanelOpen); document.getElementById('cutPanel').classList.toggle('open',cutPanelOpen); updateCutDropdown(); renderCutLists(); draw(); }
+function updateScrapDropdown(){ const q=(document.getElementById('scrapNumberInput').value||'').trim().toLowerCase(), sel=document.getElementById('scrapDropdown'), m=[]; sheets.forEach(s=>(s.parts||[]).forEach(p=>{const k=`${s.id}::${p.uid}`; if(!q||p.label.toLowerCase().includes(q)||p.uid.toLowerCase().includes(q))m.push({k,t:`${p.label} (лист ${s.sheet_idx})`});})); sel.innerHTML=m.slice(0,80).map(x=>`<option value="${escAttr(x.k)}">${escAttr(x.t)}</option>`).join(''); }
 function addScrapByNumber(){ const [sid,uid]=(document.getElementById('scrapDropdown').value||'').split('::'); const s=sheets.find(x=>x.id===sid), p=s?.parts?.find(x=>x.uid===uid); if(s&&p) toggleScrapPart(s,p); }
-function updateCutDropdown(){ const q=(document.getElementById('cutNumberInput').value||'').trim().toLowerCase(), sel=document.getElementById('cutDropdown'), m=[]; sheets.forEach(s=>(s.parts||[]).forEach(p=>{const k=`${s.id}::${p.uid}`; if(!q||p.label.toLowerCase().includes(q))m.push({k,t:`${p.label} (лист ${s.sheet_idx})`});})); sel.innerHTML=m.slice(0,80).map(x=>`<option value="${escAttr(x.k)}">${escAttr(x.t)}</option>`).join(''); }
-function addCutPartByNumber(){ const k=document.getElementById('cutDropdown').value; if(!k)return; cutPartKeys.has(k)?cutPartKeys.delete(k):cutPartKeys.add(k); renderCutLists(); draw(); }
-function toggleScrapPart(sheet,part){ const k=`${sheet.id}::${part.uid}`, i=scrapItems.findIndex(x=>x.key===k); if(i>=0)scrapItems.splice(i,1); else scrapItems.push({...part,key:k,thickness:sheet.thickness}); fetch('/api/scrap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:scrapItems})}); renderScrapList(); draw(); }
+function updateCutDropdown(){ const q=(document.getElementById('cutNumberInput').value||'').trim().toLowerCase(), sel=document.getElementById('cutDropdown'), m=[]; sheets.forEach(s=>(s.parts||[]).forEach(p=>{const k=`${s.id}::${p.uid}`; if(!q||p.label.toLowerCase().includes(q)||p.uid.toLowerCase().includes(q))m.push({k,t:`${p.label} (лист ${s.sheet_idx})`});})); sel.innerHTML=m.slice(0,80).map(x=>`<option value="${escAttr(x.k)}">${escAttr(x.t)}</option>`).join(''); }
+function addCutPartByNumber(){ const [sid,uid]=(document.getElementById('cutDropdown').value||'').split('::'); const s=sheets.find(x=>x.id===sid), p=s?.parts?.find(x=>x.uid===uid); if(s&&p) toggleCutPart(s,p); }
+function toggleCutPart(sheet,part){
+  const k=`${sheet.id}::${part.uid}`;
+  const idx=cutItems.findIndex(x=>x.key===k);
+  if(idx>=0){ cutItems.splice(idx,1); cutPartKeys.delete(k); }
+  else { cutItems.push({...part,key:k,sheet_id:sheet.id,thickness:sheet.thickness}); cutPartKeys.add(k); }
+  renderCutLists(); draw();
+}
+function clearCutQueue(){ cutItems=[]; cutPartKeys.clear(); renderCutLists(); draw(); }
+function toggleScrapPart(sheet,part){ const k=`${sheet.id}::${part.uid}`, i=scrapItems.findIndex(x=>x.key===k); if(i>=0)scrapItems.splice(i,1); else scrapItems.push({...part,key:k,sheet_id:sheet.id,thickness:sheet.thickness}); fetch('/api/scrap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:scrapItems})}); renderScrapList(); draw(); }
 function clearScrapQueue(){ scrapItems=[]; fetch('/api/scrap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:[]})}); renderScrapList(); draw(); }
 function renderScrapList(){ document.getElementById('scrapCount').textContent=`${scrapItems.length} шт.`; document.getElementById('scrapBtnText').textContent=`Брак (${scrapItems.length})`; document.getElementById('scrapList').innerHTML=scrapItems.map((it,i)=>`<div class="scrap-item"><span>${escAttr(it.label)}</span><button style="width:auto;padding:2px 6px;" onclick="scrapItems.splice(${i},1);renderScrapList();draw();">×</button></div>`).join(''); }
-function renderCutLists(){ document.getElementById('cutBtnText').textContent=`Порезано (${cutSheetIds.size+cutPartKeys.size})`; document.getElementById('cutSheetsList').innerHTML=sheets.map(s=>`<label class="scrap-cut-item"><input type="checkbox" ${cutSheetIds.has(s.id)?'checked':''} onchange="cutSheetIds[this.checked?'add':'delete']('${escAttr(s.id)}');renderCutLists();draw();"><span>Лист ${s.sheet_idx} (${s.thickness}мм)</span></label>`).join(''); }
-async function repackScrapIntoOtherSheets(){ const data=await (await fetch('/api/scrap/repack',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:scrapItems,cut_sheet_ids:Array.from(cutSheetIds),cut_part_keys:Array.from(cutPartKeys),sheet_w:parseFloat(document.getElementById('sheetW').value)||1830,sheet_h:parseFloat(document.getElementById('sheetH').value)||2750,cutter_d:parseFloat(document.getElementById('cutterD').value)||4,part_gap:parseFloat(document.getElementById('partGap').value)||4,margin:parseFloat(document.getElementById('margin').value)||10,allow_rotate:!document.getElementById('grainLockY').checked,use_remnants:document.getElementById('useRemnants').checked})})).json(); document.getElementById('scrapHint').textContent=data.message||'Готово'; if(data.sheets){sheets=data.sheets;scrapItems=[];renderScrapList();renderSheetSelect(data.focus_sheet_id);draw();} }
-function renderLayers(){ const newBox=document.getElementById('newLayersBox'), savedBox=document.getElementById('savedLayersBox'), card=l=>{const r=profiles[l]||{strategy:'pocket_offset',direction:'CCW',depth:12.5,pass_depth:6,feed_z:4500,feed_xy:4300,spiral_entry:false}; return `<div class="layer-card ${newLayersSet.has(l)?'new-layer':''}"><div class="layer-title"><span>${escAttr(l)}</span></div><div class="grid2"><select onchange="profiles['${escAttr(l)}'].strategy=this.value"><option value="ignore" ${r.strategy==='ignore'?'selected':''}>Игнор</option><option value="contour_out" ${r.strategy==='contour_out'?'selected':''}>Контур снаружи</option><option value="contour_in" ${r.strategy==='contour_in'?'selected':''}>Контур внутри</option><option value="pocket_offset" ${r.strategy==='pocket_offset'?'selected':''}>Карман</option><option value="drill" ${r.strategy==='drill'?'selected':''}>Сверление</option></select><select onchange="profiles['${escAttr(l)}'].direction=this.value"><option value="CCW" ${r.direction==='CCW'?'selected':''}>CCW</option><option value="CW" ${r.direction==='CW'?'selected':''}>CW</option></select><input type="number" step="0.5" value="${r.depth}" onchange="profiles['${escAttr(l)}'].depth=parseFloat(this.value)||0"><input type="number" step="0.5" value="${r.pass_depth}" onchange="profiles['${escAttr(l)}'].pass_depth=parseFloat(this.value)||1"></div></div>`;}; newBox.innerHTML=allLayers.filter(l=>newLayersSet.has(l)).map(card).join(''); savedBox.innerHTML=allLayers.filter(l=>!newLayersSet.has(l)).map(card).join(''); savedBox.classList.toggle('hidden-box',!savedExpanded); document.getElementById('toggleSavedBtn').textContent=`${savedExpanded?'Скрыть':'Показать'} сохранённые слои`; }
+function renderCutLists(){
+  const activeMap=new Map();
+  sheets.forEach(s=>(s.parts||[]).forEach(pt=>{
+    const k=`${s.id}::${pt.uid}`;
+    if(cutPartKeys.has(k)||cutItems.some(x=>x.key===k)){
+      activeMap.set(k,{...pt,key:k,sheet_id:s.id,sheet_idx:s.sheet_idx,thickness:s.thickness});
+    }
+  }));
+  cutItems=Array.from(activeMap.values());
+  cutPartKeys=new Set(activeMap.keys());
+  document.getElementById('cutBtnText').textContent=`Порезано (${cutSheetIds.size+cutPartKeys.size})`;
+  document.getElementById('cutPartsList').innerHTML=cutItems.map(it=>`<div class="scrap-item"><span>${escAttr(it.label)} (лист ${it.sheet_idx||''})</span><button type="button" style="width:auto;padding:2px 6px;" onclick="cutPartKeys.delete('${escAttr(it.key)}');cutItems=cutItems.filter(x=>x.key!=='${escAttr(it.key)}');renderCutLists();draw();">×</button></div>`).join('')||'<div class="hint">Детали не выбраны</div>';
+  document.getElementById('cutSheetsList').innerHTML=sheets.map(s=>`<label class="scrap-cut-item"><input type="checkbox" ${cutSheetIds.has(s.id)?'checked':''} onchange="cutSheetIds[this.checked?'add':'delete']('${escAttr(s.id)}');renderCutLists();draw();"><span>Лист ${s.sheet_idx} (${s.thickness}мм)</span></label>`).join('');
+}
+async function repackScrapIntoOtherSheets(){
+  const data=await (await fetch('/api/scrap/repack',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:scrapItems,cut_items:cutItems,cut_sheet_ids:Array.from(cutSheetIds),cut_part_keys:Array.from(cutPartKeys),sheet_w:parseFloat(document.getElementById('sheetW').value)||1830,sheet_h:parseFloat(document.getElementById('sheetH').value)||2750,cutter_d:parseFloat(document.getElementById('cutterD').value)||4,part_gap:parseFloat(document.getElementById('partGap').value)||4,margin:parseFloat(document.getElementById('margin').value)||10,allow_rotate:!document.getElementById('grainLockY').checked,use_remnants:document.getElementById('useRemnants').checked})})).json();
+  document.getElementById('scrapHint').textContent=data.message||'Готово';
+  if(data.sheets){
+    const excluded=new Set(data.excluded_uids||[]);
+    sheets=data.sheets;
+    scrapItems=[];
+    cutItems=cutItems.filter(it=>!excluded.has(it.uid)&&!cutSheetIds.has(it.sheet_id));
+    cutPartKeys=new Set(cutItems.map(it=>it.key));
+    excluded.forEach(u=>{selectedPartUids.delete(u);delete entryMap[u];});
+    Object.keys(orderMap).forEach(sid=>{orderMap[sid]=(orderMap[sid]||[]).filter(u=>!excluded.has(u));});
+    renderScrapList();
+    renderCutLists();
+    renderSheetSelect(data.focus_sheet_id);
+    draw();
+  }
+}
+function setLayerStrategy(layer,strategy){
+  if(strategy==='contour'){
+    if(!['contour_out','contour_in'].includes(profiles[layer].strategy))profiles[layer].strategy='contour_out';
+  }else profiles[layer].strategy=strategy;
+  renderLayers();
+}
+function setContourSide(layer,side){profiles[layer].strategy=side==='inside'?'contour_in':'contour_out';}
+function renderLayers(){
+  const newBox=document.getElementById('newLayersBox'), savedBox=document.getElementById('savedLayersBox');
+  const card=l=>{
+    const r=profiles[l]||{strategy:'pocket_offset',direction:'CCW',depth:12.5,pass_depth:6,feed_z:4500,feed_xy:4300,stepover_pct:50,allowance:0,spiral_entry:false};
+    const strategy=['contour_out','contour_in'].includes(r.strategy)?'contour':r.strategy;
+    const isContour=strategy==='contour', isPocket=strategy==='pocket_offset', isDrill=strategy==='drill', isIgnore=strategy==='ignore';
+    const layer=escAttr(l);
+    return `<div class="layer-card ${newLayersSet.has(l)?'new-layer':''}">
+      <div class="layer-title"><span>${layer}</span></div>
+      <div class="grid2">
+        <div><label class="hint">Стратегия</label><select onchange="setLayerStrategy('${layer}',this.value)">
+          <option value="" ${isIgnore?'selected':''} disabled>Не выбрано</option>
+          <option value="contour" ${isContour?'selected':''}>Контур</option>
+          <option value="pocket_offset" ${isPocket?'selected':''}>Выборка</option>
+          <option value="drill" ${isDrill?'selected':''}>Сверление</option>
+        </select></div>
+        <div style="${isContour?'':'display:none;'}"><label class="hint">Сторона контура</label><select onchange="setContourSide('${layer}',this.value)">
+          <option value="outside" ${r.strategy==='contour_out'?'selected':''}>Внешний</option>
+          <option value="inside" ${r.strategy==='contour_in'?'selected':''}>Внутренний</option>
+        </select></div>
+        <div style="${isIgnore?'display:none;':''}"><label class="hint">Глубина (мм)</label><input type="number" min="0.1" step="0.1" value="${r.depth}" onchange="profiles['${layer}'].depth=parseFloat(this.value)||0"></div>
+        <div style="${isDrill||isIgnore?'display:none;':''}"><label class="hint">Глубина за проход (мм)</label><input type="number" min="0.1" step="0.1" value="${r.pass_depth}" onchange="profiles['${layer}'].pass_depth=parseFloat(this.value)||1"></div>
+        <div style="${isContour||isPocket?'':'display:none;'}"><label class="hint">Припуск (мм)</label><input type="number" min="0" step="0.1" value="${r.allowance}" onchange="profiles['${layer}'].allowance=parseFloat(this.value)||0"></div>
+        <div style="${isPocket?'':'display:none;'}"><label class="hint">Шаг выборки (% Ø фрезы)</label><input type="number" min="5" max="99" step="1" value="${r.stepover_pct}" onchange="profiles['${layer}'].stepover_pct=parseFloat(this.value)||50"></div>
+        <div style="${isDrill||isIgnore?'display:none;':''}"><label class="hint">Направление фрезы</label><select onchange="profiles['${layer}'].direction=this.value">
+          <option value="CCW" ${r.direction==='CCW'?'selected':''}>CCW</option><option value="CW" ${r.direction==='CW'?'selected':''}>CW</option>
+        </select></div>
+        <label class="checkbox-row" style="${isDrill||isIgnore?'display:none;':''}"><input type="checkbox" ${r.spiral_entry?'checked':''} onchange="profiles['${layer}'].spiral_entry=this.checked"><span>Спиральное врезание</span></label>
+      </div>
+    </div>`;
+  };
+  newBox.innerHTML=allLayers.filter(l=>newLayersSet.has(l)).map(card).join('');
+  savedBox.innerHTML=allLayers.filter(l=>!newLayersSet.has(l)).map(card).join('');
+  savedBox.classList.toggle('hidden-box',!savedExpanded);
+  document.getElementById('toggleSavedBtn').textContent=`${savedExpanded?'Скрыть':'Показать'} сохранённые слои`;
+}
 function toggleSavedLayers(){ savedExpanded=!savedExpanded; renderLayers(); }
-async function saveLayers(){ const data=await (await fetch('/api/layers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({profiles})})).json(); newLayersSet.clear(); renderLayers(); document.getElementById('status').textContent=data.message||'Сохранено'; }
-function renderSheetSelect(focusId){ const sel=document.getElementById('sheetSelect'); sel.innerHTML=sheets.map(s=>`<option value="${escAttr(s.id)}">Лист ${s.sheet_idx} (${s.thickness}мм, ${s.fill_pct}%)</option>`).join(''); if(focusId&&sheets.some(s=>s.id===focusId))sel.value=focusId; sel.onchange=()=>{currentSheet=sheets.find(s=>s.id===sel.value)||sheets[0]||null;renderOrderList();draw();}; currentSheet=sheets.find(s=>s.id===sel.value)||sheets[0]||null; renderOrderList(); }
-function renderOrderList(){ const ord=currentSheet?(orderMap[currentSheet.id]||[]):[]; document.getElementById('orderList').innerHTML=ord.map((u,i)=>`<div class="order-item"><span>${i+1}. ${escAttr(u)}</span><button style="width:auto;padding:2px 6px;" onclick="removeOrder('${escAttr(u)}')">×</button></div>`).join(''); }
-function removeOrder(u){ if(!currentSheet)return; orderMap[currentSheet.id]=(orderMap[currentSheet.id]||[]).filter(x=>x!==u); renderOrderList(); draw(); }
+async function saveLayers(){ const data=await (await fetch('/api/layers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({profiles})})).json(); newLayersSet.clear(); savedExpanded=false; renderLayers(); document.getElementById('status').textContent=data.message||'Настройки слоёв сохранены; сохранённые слои свернуты'; }
+function renderSheetSelect(focusId){ const sel=document.getElementById('sheetSelect'); sel.innerHTML=sheets.map(s=>`<option value="${escAttr(s.id)}">Лист ${s.sheet_idx} (${s.thickness}мм, ${s.fill_pct}%)</option>`).join(''); if(focusId&&sheets.some(s=>s.id===focusId))sel.value=focusId; sel.onchange=()=>{currentSheet=sheets.find(s=>s.id===sel.value)||sheets[0]||null;selectedPartUids.clear();hoverNode=null;hoverNodePartUid='';renderOrderList();draw();renderSheetOverview();updateScrapDropdown();updateCutDropdown();}; currentSheet=sheets.find(s=>s.id===sel.value)||sheets[0]||null; renderOrderList(); renderSheetOverview(); updateScrapDropdown(); updateCutDropdown(); renderCutLists(); }
+function renderSheetOverview(){ const box=document.getElementById('sheetOverview'); box.replaceChildren(); const ns='http://www.w3.org/2000/svg'; sheets.forEach(s=>{const sw=Number(s.sheet_w)||1,sh=Number(s.sheet_h)||1,card=document.createElement('div');card.className=`sheet-preview-card ${currentSheet?.id===s.id?'active':''}`;card.onclick=()=>selectSheet(s.id);const svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox',`0 0 ${sw} ${sh}`);svg.setAttribute('preserveAspectRatio','xMidYMid meet');const board=document.createElementNS(ns,'rect');board.setAttribute('width',sw);board.setAttribute('height',sh);board.setAttribute('fill','#f8fafc');board.setAttribute('stroke','#334155');board.setAttribute('stroke-width',Math.max(sw,sh)/250);svg.append(board);let usedW=0;(s.parts||[]).forEach(p=>{const x=Number(p.x)||0,y=Number(p.y)||0,w=Number(p.w)||0,h=Number(p.h)||0;usedW=Math.max(usedW,x+w);const isCut=cutSheetIds.has(s.id)||cutPartKeys.has(`${s.id}::${p.uid}`);const rect=document.createElementNS(ns,'rect');rect.setAttribute('x',x);rect.setAttribute('y',sh-y-h);rect.setAttribute('width',w);rect.setAttribute('height',h);rect.setAttribute('fill',isCut?'#5eead4':'#93c5fd');rect.setAttribute('stroke',isCut?'#0f766e':'#1d4ed8');rect.setAttribute('stroke-width',Math.max(sw,sh)/500);const title=document.createElementNS(ns,'title');title.textContent=p.uid||p.name||'Деталь';rect.append(title);svg.append(rect);});const label=document.createElement('div');label.className='sheet-preview-label';label.textContent=`Лист ${s.sheet_idx}: ${s.parts?.length||0} деталей, занято X ${Math.round(usedW*10)/10} мм`;card.append(svg,label);box.append(card);}); }
+function selectSheet(id){ const sel=document.getElementById('sheetSelect'); sel.value=id; sel.dispatchEvent(new Event('change')); }
+function renderOrderList(){ const ord=currentSheet?(orderMap[currentSheet.id]||[]):[]; document.getElementById('orderList').innerHTML=ord.map((u,i)=>`<div class="order-item"><span>FK#${i+1}. ${escAttr(u)}</span><button style="width:auto;padding:2px 6px;" onclick="removeOrder('${escAttr(u)}')">×</button></div>`).join(''); }
+function removeOrder (u){ if(!currentSheet)return; orderMap[currentSheet.id]=(orderMap[currentSheet.id]||[]).filter(x=>x!==u); selectedPartUids.delete(u); delete entryMap[u]; if(hoverNodePartUid===u){hoverNode=null;hoverNodePartUid='';} renderOrderList(); draw(); }
 function autoFillRemaining(){ if(!currentSheet)return; const ord=orderMap[currentSheet.id]||[]; (currentSheet.parts||[]).forEach(p=>{if(!ord.includes(p.uid))ord.push(p.uid);}); orderMap[currentSheet.id]=ord; renderOrderList(); draw(); }
-function clearOrder(){ if(!currentSheet)return; orderMap[currentSheet.id]=[]; entryMap={}; renderOrderList(); draw(); }
-async function reloadSheets(compact,stepVariant){ if(stepVariant)compactVariant=(compactVariant+1)%8; const p=new URLSearchParams({sheet_w:document.getElementById('sheetW').value||'1830',sheet_h:document.getElementById('sheetH').value||'2750',cutter_d:document.getElementById('cutterD').value||'4',part_gap:document.getElementById('partGap').value||'4',margin:document.getElementById('margin').value||'10',use_remnants:document.getElementById('useRemnants').checked?'1':'0',allow_rotate:document.getElementById('grainLockY').checked?'0':'1',compact:compact?'1':'0',variant:String(compactVariant)}); const data=await (await fetch('/api/sheets?'+p.toString())).json(); sheets=data.sheets||[]; allLayers=data.layers||[]; newLayersSet=new Set(data.new_layers||[]); profiles=data.profiles||{}; scrapItems=data.scrap||[]; document.getElementById('remnantsInfo').textContent=`Остатков в базе: ${(data.remnants||[]).length}`; renderLayers(); renderScrapList(); renderSheetSelect(currentSheet?.id); draw(); }
+function clearOrder(){ if(!currentSheet)return; orderMap[currentSheet.id]=[]; entryMap={}; selectedPartUids.clear(); hoverNode=null; hoverNodePartUid=''; renderOrderList(); draw(); }
+async function reloadSheets(compact,stepVariant){nestingPollEpoch++;if(nestingPollTimer){clearTimeout(nestingPollTimer);nestingPollTimer=null;}const running=(await (await fetch('/api/nesting/status')).json()).running;if(running){await fetch('/api/nesting/stop',{method:'POST'});let state;do{await new Promise(resolve=>setTimeout(resolve,100));state=await (await fetch('/api/nesting/status')).json();}while(state.running);}nestingBestIteration=0;if(stepVariant)compactVariant=(compactVariant+1)%12; const p=new URLSearchParams({sheet_w:document.getElementById('sheetW').value||'1830',sheet_h:document.getElementById('sheetH').value||'2750',cutter_d:document.getElementById('cutterD').value||'4',part_gap:document.getElementById('partGap').value||'4',margin:document.getElementById('margin').value||'10',use_remnants:document.getElementById('useRemnants').checked?'1':'0',allow_rotate:document.getElementById('grainLockY').checked?'0':'1',compact:compact?'1':'0',variant:String(compactVariant)}); const response=await fetch('/api/sheets?'+p.toString()); const data=await response.json(); applyNestingSheets(data); }
+function applyNestingSheets(data){ sheets=data.sheets||[]; allLayers=data.layers||[]; newLayersSet=new Set(data.new_layers||[]); profiles=data.profiles||{}; scrapItems=data.scrap||[]; document.getElementById('remnantsInfo').textContent=`Остатков в базе: ${(data.remnants||[]).length}`; renderLayers(); renderScrapList(); renderSheetSelect(currentSheet?.id); draw(); }
+function nestingConfig(){return {sheet_w:parseFloat(document.getElementById('sheetW').value)||1830,sheet_h:parseFloat(document.getElementById('sheetH').value)||2750,cutter_d:parseFloat(document.getElementById('cutterD').value)||4,part_gap:parseFloat(document.getElementById('partGap').value)||4,margin:parseFloat(document.getElementById('margin').value)||10,use_remnants:document.getElementById('useRemnants').checked,allow_rotate:!document.getElementById('grainLockY').checked};}
+async function startNestingOptimization(){ if(reloadTimer)clearTimeout(reloadTimer); const status=document.getElementById('nestingStatus'); try{const response=await fetch('/api/nesting/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(nestingConfig())}),data=await response.json();if(!response.ok)throw new Error(data.error||'Не удалось запустить оптимизацию');nestingBestIteration=0;nestingPollEpoch++;document.getElementById('nestingStartBtn').disabled=true;document.getElementById('nestingStopBtn').disabled=false;status.textContent='Поиск лучшей раскладки…';pollNestingStatus();}catch(e){status.textContent=`Ошибка: ${e.message}`;}}
+async function stopNestingOptimization(){ try{await fetch('/api/nesting/stop',{method:'POST'});document.getElementById('nestingStatus').textContent='Останавливаю поиск и сохраняю лучший вариант…';}catch(e){document.getElementById('nestingStatus').textContent=`Ошибка остановки: ${e.message}`;}}
+async function pollNestingStatus(){if(nestingPollTimer)clearTimeout(nestingPollTimer);const epoch=nestingPollEpoch;try{const response=await fetch('/api/nesting/status'),data=await response.json();if(epoch!==nestingPollEpoch)return;if(data.has_best&&data.best_iteration!==nestingBestIteration){const appliedResponse=await fetch('/api/nesting/apply-best',{method:'POST'}),applied=await appliedResponse.json();if(epoch!==nestingPollEpoch)return;if(!appliedResponse.ok)throw new Error(applied.error||'Не удалось применить найденную раскладку');nestingBestIteration=applied.best_iteration;applyNestingSheets(applied.best);document.getElementById('nestingStatus').textContent=`Лучший вариант: ${applied.best_score?.[0]??sheets.length} листов; максимальная занятая ширина ${Math.round((applied.best_score?.[1]||0)*100)}%; итерация ${applied.best_iteration} (проверено ${data.iteration})`;}else if(data.iteration){document.getElementById('nestingStatus').textContent=`Проверено вариантов: ${data.iteration}; лучший найден на итерации ${data.best_iteration}`;}if(data.error)document.getElementById('nestingStatus').textContent=`Ошибка: ${data.error}`;document.getElementById('nestingStartBtn').disabled=data.running;document.getElementById('nestingStopBtn').disabled=!data.running;if(data.running&&epoch===nestingPollEpoch)nestingPollTimer=setTimeout(pollNestingStatus,500);else if(!data.error){document.getElementById('nestingStatus').textContent=`Остановлено. Лучший вариант сохранён: ${data.best_score?.[0]??sheets.length} листов.`;}}catch(e){if(epoch!==nestingPollEpoch)return;document.getElementById('nestingStatus').textContent=`Ошибка: ${e.message}`;nestingPollTimer=setTimeout(pollNestingStatus,1000);}}
+async function chooseDxfFolder(){ const data=await (await fetch('/api/dxf/choose-folder',{method:'POST'})).json(); if(data.folder){ await refreshDxfFiles(); await reloadSheets(false,false); } document.getElementById('dxfFolderPath').textContent=data.folder||data.message||''; }
+async function refreshDxfFiles(){ const data=await (await fetch('/api/dxf/files')).json(); document.getElementById('dxfFolderPath').textContent=data.folder||''; const box=document.getElementById('dxfFilesList'); box.innerHTML=(data.files||[]).map(f=>`<label class="scrap-cut-item"><input type="checkbox" value="${escAttr(f.name)}" ${f.selected?'checked':''} onchange="saveSelectedDxfFiles()"><span>${escAttr(f.relative)}</span></label>`).join('')||(data.folder?'<div class="hint">DXF-файлы не найдены</div>':''); }
+async function saveSelectedDxfFiles(){ const names=Array.from(document.querySelectorAll('#dxfFilesList input:checked')).map(x=>x.value); await fetch('/api/dxf/files',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({files:names})}); await reloadSheets(false,false); }
+function selectAllDxfFiles(on){ document.querySelectorAll('#dxfFilesList input').forEach(x=>x.checked=on); saveSelectedDxfFiles(); }
 async function saveCurrentRemnant(){ if(!currentSheet)return; const data=await (await fetch('/api/remnants/save_from_sheet',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sheet_id:currentSheet.id,margin:parseFloat(document.getElementById('margin').value)||10})})).json(); document.getElementById('remnantsInfo').textContent=data.message||'Готово'; }
 async function exportNC(){ if(!currentSheet)return; const data=await (await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sheet_id:currentSheet.id,order:orderMap[currentSheet.id]||[],entry_points:entryMap,cutter_d:parseFloat(document.getElementById('cutterD').value)||4,origin:document.getElementById('originSelect').value||'BL',profiles,label_cols:3,label_logo:document.getElementById('labelLogo').checked,label_edges:document.getElementById('labelEdges').checked})})).json(); document.getElementById('status').textContent=data.message||'Готово'; }
-function draw(){ ctx.clearRect(0,0,canvas.width,canvas.height); if(!currentSheet)return; const sw=currentSheet.sheet_w||1830,sh=currentSheet.sheet_h||2750,scale=Math.min((canvas.width-72)/sw,(canvas.height-72)/sh),ox=(canvas.width-sw*scale)/2,oy=(canvas.height-sh*scale)/2; ctx.fillStyle='#fff'; ctx.fillRect(ox,oy,sw*scale,sh*scale); ctx.strokeStyle='#111827'; ctx.lineWidth=2; ctx.strokeRect(ox,oy,sw*scale,sh*scale); const ord=orderMap[currentSheet.id]||[], scrapKeys=new Set(scrapItems.map(x=>x.key)); (currentSheet.parts||[]).forEach(p=>{const x=ox+p.x*scale,y=oy+(sh-p.y-p.h)*scale,w=p.w*scale,h=p.h*scale,isScrap=scrapKeys.has(`${currentSheet.id}::${p.uid}`); ctx.fillStyle=isScrap?'rgba(220,38,38,0.28)':'rgba(37,99,235,0.08)'; ctx.fillRect(x,y,w,h); ctx.strokeStyle=isScrap?'#dc2626':'#1d4ed8'; ctx.lineWidth=1.5; ctx.strokeRect(x,y,w,h); (p.contours||[]).forEach(c=>{const pts=c.points||[]; if(pts.length<2)return; ctx.beginPath(); pts.forEach((pt,i)=>{const cx=ox+pt[0]*scale,cy=oy+(sh-pt[1])*scale; i?ctx.lineTo(cx,cy):ctx.moveTo(cx,cy);}); ctx.closePath(); ctx.strokeStyle=String(c.layer||'').toUpperCase().startsWith('FK_')?'#111827':'#d97706'; ctx.stroke();}); const seq=ord.indexOf(p.uid); ctx.fillStyle='#111827'; ctx.font='bold 12px Arial'; ctx.fillText(`${seq>=0?'#'+(seq+1)+' ':''}${p.label}`,x+4,y+15); }); }
-canvas.addEventListener('click',e=>{ if(!currentSheet)return; const r=canvas.getBoundingClientRect(),sw=currentSheet.sheet_w||1830,sh=currentSheet.sheet_h||2750,scale=Math.min((canvas.width-72)/sw,(canvas.height-72)/sh),ox=(canvas.width-sw*scale)/2,oy=(canvas.height-sh*scale)/2,wx=((e.clientX-r.left)*(canvas.width/r.width)-ox)/scale,wy=sh-((e.clientY-r.top)*(canvas.height/r.height)-oy)/scale; const hit=(currentSheet.parts||[]).find(p=>wx>=p.x&&wx<=p.x+p.w&&wy>=p.y&&wy<=p.y+p.h); if(!hit)return; if(scrapMode){toggleScrapPart(currentSheet,hit);return;} if(cutMode){const k=`${currentSheet.id}::${hit.uid}`;cutPartKeys.has(k)?cutPartKeys.delete(k):cutPartKeys.add(k);renderCutLists();draw();return;} if(e.shiftKey){entryMap[hit.uid]={x:wx,y:wy};}else{const ord=orderMap[currentSheet.id]||[];if(!ord.includes(hit.uid))ord.push(hit.uid);orderMap[currentSheet.id]=ord;renderOrderList();} draw(); });
-syncGapWithCutter(); reloadSheets(true,false);
+
+function getCanvasTransform(){
+  const sw=currentSheet.sheet_w||1830, sh=currentSheet.sheet_h||2750;
+  const scale=Math.min((canvas.width-72)/sw,(canvas.height-72)/sh);
+  const ox=(canvas.width-sw*scale)/2, oy=(canvas.height-sh*scale)/2;
+  return {sw,sh,scale,ox,oy};
+}
+function eventToWorld(e){
+  const r=canvas.getBoundingClientRect(), {sh,scale,ox,oy}=getCanvasTransform();
+  const wx=((e.clientX-r.left)*(canvas.width/Math.max(1,r.width))-ox)/scale;
+  const wy=sh-((e.clientY-r.top)*(canvas.height/Math.max(1,r.height))-oy)/scale;
+  return {wx,wy,scale};
+}
+function isFkLayerName(layer){
+  const u=String(layer||'').trim().toUpperCase().replace(/^B_/,'');
+  return /^FK_\d+/.test(u)||u==='CONTOUR'||u==='OUTER'||u==='CUT';
+}
+function collectPartNodes(part){
+  const nodes=[];
+  (part.contours||[]).forEach(c=>{
+    const lay=String(c.layer||''), isFk=isFkLayerName(lay);
+    (c.points||[]).forEach((pt,idx)=>{
+      if(Array.isArray(pt)&&pt.length>=2){
+        const x=Number(pt[0]), y=Number(pt[1]);
+        if(Number.isFinite(x)&&Number.isFinite(y)) nodes.push({x,y,layer:lay,idx,isFk});
+      }
+    });
+  });
+  if(!nodes.length){
+    const x=Number(part.x||0), y=Number(part.y||0), w=Number(part.w||0), h=Number(part.h||0);
+    nodes.push(
+      {x,y,layer:'FK_BOX',idx:0,isFk:true},
+      {x:x+w,y,layer:'FK_BOX',idx:1,isFk:true},
+      {x:x+w,y:y+h,layer:'FK_BOX',idx:2,isFk:true},
+      {x,y:y+h,layer:'FK_BOX',idx:3,isFk:true}
+    );
+  }
+  return nodes;
+}
+function findNearestPartNode(part,wx,wy,maxDistMm){
+  const nodes=collectPartNodes(part);
+  let best=null;
+  for(const n of nodes){
+    const d=Math.hypot(n.x-wx,n.y-wy);
+    const score=d-(n.isFk?0.5:0);
+    if(d<=maxDistMm&&(!best||score<best.score)) best={...n,dist:d,score};
+  }
+  return best;
+}
+function isZLayerName(layer){
+  const u=String(layer||'').trim().toUpperCase().replace(/^B_/,'');
+  return /^(?:Z|NZ|N2|VO)(?:_|$)/.test(u);
+}
+
+function draw(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  if(!currentSheet)return;
+  const {sw,sh,scale,ox,oy}=getCanvasTransform();
+  ctx.fillStyle='#fff';
+  ctx.fillRect(ox,oy,sw*scale,sh*scale);
+  ctx.strokeStyle='#111827';
+  ctx.lineWidth=2;
+  ctx.strokeRect(ox,oy,sw*scale,sh*scale);
+
+  const parts=currentSheet.parts||[];
+  for(const u of Array.from(selectedPartUids)){
+    if(!parts.some(p=>p.uid===u)) selectedPartUids.delete(u);
+  }
+  const ord=orderMap[currentSheet.id]||[], scrapKeys=new Set(scrapItems.map(x=>x.key));
+
+  parts.forEach(p=>{
+    const x=ox+p.x*scale, y=oy+(sh-p.y-p.h)*scale, w=p.w*scale, h=p.h*scale;
+    const isScrap=scrapKeys.has(`${currentSheet.id}::${p.uid}`);
+    const isCut=cutSheetIds.has(currentSheet.id)||cutPartKeys.has(`${currentSheet.id}::${p.uid}`);
+    const isSelected=selectedPartUids.has(p.uid);
+
+    // 1. Заливка и рамка детали
+    ctx.fillStyle=isScrap?'rgba(220,38,38,0.28)':isCut?'rgba(15,118,110,0.18)':isSelected?'rgba(37,99,235,0.22)':'rgba(37,99,235,0.08)';
+    ctx.fillRect(x,y,w,h);
+    ctx.save();
+    if(isCut&&!isScrap)ctx.setLineDash([7,4]);
+    ctx.strokeStyle=isScrap?'#dc2626':isCut?'#0f766e':isSelected?'#2563eb':(p.uid===hoverPartUid?'#0284c7':'#1d4ed8');
+    ctx.lineWidth=isCut?3:isSelected?3.5:1.5;
+    ctx.strokeRect(x,y,w,h);
+    ctx.restore();
+    if(isCut){
+      ctx.fillStyle='#0f766e';
+      ctx.fillRect(x+4,y+20,76,16);
+      ctx.fillStyle='#fff';
+      ctx.font='bold 10px Arial';
+      ctx.fillText('ПОРЕЗАНО',x+8,y+32);
+    }
+
+    // 2. Контуры: сначала слои Z / пазы (чтобы не терялись), потом FK / IK
+    const contours=p.contours||[];
+    contours.forEach(c=>{
+      const pts=c.points||[];
+      if(pts.length<2)return;
+      const isFk=isFkLayerName(c.layer);
+      const isZ=isZLayerName(c.layer);
+      ctx.beginPath();
+      pts.forEach((pt,i)=>{
+        const cx=ox+pt[0]*scale, cy=oy+(sh-pt[1])*scale;
+        i?ctx.lineTo(cx,cy):ctx.moveTo(cx,cy);
+      });
+      ctx.closePath();
+      if(isZ){
+        ctx.fillStyle='rgba(245,158,11,0.18)';
+        ctx.fill();
+        ctx.strokeStyle=isSelected?'#b45309':'#d97706';
+        ctx.lineWidth=isSelected?2.2:1.5;
+      } else {
+        ctx.strokeStyle=isSelected?(isFk?'#1d4ed8':'#ea580c'):(isFk?'#111827':'#7c3aed');
+        ctx.lineWidth=isSelected&&isFk?2.8:1.2;
+      }
+      ctx.stroke();
+    });
+
+    // 3. Присадки / отверстия (p.holes) — рисуются отдельным слоем поверх детали
+    (p.holes||[]).forEach(hl=>{
+      const hx=ox+hl.x*scale, hy=oy+(sh-hl.y)*scale;
+      const hr=Math.max(2.5, (Number(hl.r)||2.5)*scale);
+      const isZ=isZLayerName(hl.layer);
+      ctx.beginPath();
+      ctx.arc(hx,hy,hr,0,Math.PI*2);
+      ctx.fillStyle=isZ?'rgba(245,158,11,0.55)':'rgba(16,185,129,0.55)';
+      ctx.fill();
+      ctx.strokeStyle=isZ?'#b45309':'#047857';
+      ctx.lineWidth=1.2;
+      ctx.stroke();
+    });
+
+    // 4. Подпись детали
+    const seq=ord.indexOf(p.uid);
+    ctx.fillStyle=isSelected?'#1e3a8a':'#111827';
+    ctx.font='bold 12px Arial';
+    ctx.fillText(`${seq>=0?'FK#'+(seq+1)+' ':''}${p.label}`,x+4,y+15);
+  });
+
+  // 5. Узлы FK для всех выделенных деталей (под точкой врезки, чтобы не перекрывать её)
+  parts.filter(p=>selectedPartUids.has(p.uid)).forEach(sp=>{
+    const nodes=collectPartNodes(sp);
+    nodes.forEach(n=>{
+      const nx=ox+n.x*scale, ny=oy+(sh-n.y)*scale;
+      const isActive=hoverNode&&hoverNodePartUid===sp.uid&&Math.abs(hoverNode.x-n.x)<1e-3&&Math.abs(hoverNode.y-n.y)<1e-3;
+      ctx.fillStyle=isActive?'#f59e0b':(n.isFk?'#2563eb':'#ea580c');
+      ctx.strokeStyle='#fff';
+      ctx.lineWidth=1.6;
+      ctx.beginPath();
+      ctx.arc(nx,ny,isActive?8:5,0,Math.PI*2);
+      ctx.fill();
+      ctx.stroke();
+    });
+  });
+
+  // 6. Выбранные точки врезки (поверх всех узлов — всегда остаются ярко выделенными)
+  parts.forEach(p=>{
+    const ep=entryMap[p.uid];
+    if(!ep)return;
+    const ex=ox+ep.x*scale, ey=oy+(sh-ep.y)*scale;
+    ctx.save();
+    ctx.strokeStyle='#dc2626';
+    ctx.lineWidth=2.6;
+    ctx.beginPath();
+    ctx.arc(ex,ey,11,0,Math.PI*2);
+    ctx.stroke();
+    ctx.fillStyle='#dc2626';
+    ctx.beginPath();
+    ctx.arc(ex,ey,6.5,0,Math.PI*2);
+    ctx.fill();
+    ctx.strokeStyle='#fff';
+    ctx.lineWidth=1.8;
+    ctx.stroke();
+    ctx.restore();
+  });
+
+  // 7. Подсказка при наведении на узел FK
+  if(hoverNode){
+    const hx=ox+hoverNode.x*scale, hy=oy+(sh-hoverNode.y)*scale;
+    ctx.save();
+    ctx.strokeStyle='#f59e0b';
+    ctx.lineWidth=2.5;
+    ctx.beginPath();
+    ctx.arc(hx,hy,13,0,Math.PI*2);
+    ctx.stroke();
+    const tag=`Узел FK: X=${hoverNode.x.toFixed(1)} Y=${hoverNode.y.toFixed(1)}`;
+    ctx.font='bold 12px Arial';
+    const tw=ctx.measureText(tag).width+12;
+    const bx=Math.min(canvas.width-tw-8,hx+14), by=Math.max(24,hy-12);
+    ctx.fillStyle='rgba(17,24,39,0.92)';
+    ctx.fillRect(bx,by-16,tw,22);
+    ctx.fillStyle='#fef08a';
+    ctx.fillText(tag,bx+6,by);
+    ctx.restore();
+  }
+}
+
+canvas.addEventListener('mousemove',e=>{
+  if(!currentSheet)return;
+  const {wx,wy,scale}=eventToWorld(e);
+  const parts=currentSheet.parts||[];
+  const hit=parts.find(p=>wx>=p.x&&wx<=p.x+p.w&&wy>=p.y&&wy<=p.y+p.h);
+  const nextHoverUid=hit?hit.uid:'';
+  const snapRadiusMm=Math.max(22,30/Math.max(0.05,scale));
+
+  let nextNode=null, nextNodePartUid='';
+  if(hit&&selectedPartUids.has(hit.uid)){
+    const n=findNearestPartNode(hit,wx,wy,snapRadiusMm);
+    if(n){nextNode=n;nextNodePartUid=hit.uid;}
+  }
+  if(!nextNode){
+    let best=null, bestUid='';
+    for(const p of parts){
+      if(!selectedPartUids.has(p.uid))continue;
+      const n=findNearestPartNode(p,wx,wy,snapRadiusMm);
+      if(n&&(!best||n.score<best.score)){best=n;bestUid=p.uid;}
+    }
+    nextNode=best;
+    nextNodePartUid=bestUid;
+  }
+
+  const changed=nextHoverUid!==hoverPartUid||nextNodePartUid!==hoverNodePartUid||((nextNode?.x)!==(hoverNode?.x)||(nextNode?.y)!==(hoverNode?.y));
+  hoverPartUid=nextHoverUid;
+  hoverNode=nextNode;
+  hoverNodePartUid=nextNodePartUid;
+  if(changed) draw();
+});
+
+canvas.addEventListener('mouseleave',()=>{
+  hoverPartUid='';
+  hoverNode=null;
+  hoverNodePartUid='';
+  draw();
+});
+
+canvas.addEventListener('click',e=>{
+  if(!currentSheet)return;
+  const {wx,wy,scale}=eventToWorld(e);
+  const parts=currentSheet.parts||[];
+  const hit=parts.find(p=>wx>=p.x&&wx<=p.x+p.w&&wy>=p.y&&wy<=p.y+p.h);
+
+  if(scrapMode&&hit){toggleScrapPart(currentSheet,hit);return;}
+  if(cutMode&&hit){toggleCutPart(currentSheet,hit);return;}
+
+  const snapRadiusMm=Math.max(22,30/Math.max(0.05,scale));
+
+  if(hit&&selectedPartUids.has(hit.uid)){
+    const node=hoverNodePartUid===hit.uid?hoverNode:null;
+    const existingEntry=entryMap[hit.uid];
+    const clickedExistingEntry=node&&existingEntry&&
+      Math.abs(existingEntry.x-node.x)<1e-3&&Math.abs(existingEntry.y-node.y)<1e-3;
+    if(node&&!clickedExistingEntry){
+      entryMap[hit.uid]={x:node.x,y:node.y};
+      draw();return;
+    }
+
+    selectedPartUids.delete(hit.uid);
+    delete entryMap[hit.uid];
+    const ord=orderMap[currentSheet.id]||[];
+    const idx=ord.indexOf(hit.uid);
+    if(idx!==-1){
+      ord.splice(idx,1);
+      orderMap[currentSheet.id]=ord;
+      renderOrderList();
+    }
+    if(hoverNodePartUid===hit.uid){hoverNode=null;hoverNodePartUid='';}
+    draw();return;
+  }
+
+  if(hoverNode&&hoverNodePartUid&&selectedPartUids.has(hoverNodePartUid)){
+    entryMap[hoverNodePartUid]={x:hoverNode.x,y:hoverNode.y};
+    draw();return;
+  }
+
+  if(!hit)return;
+
+  selectedPartUids.add(hit.uid);
+  const ord=orderMap[currentSheet.id]||[];
+  if(!ord.includes(hit.uid)){
+    ord.push(hit.uid);
+    orderMap[currentSheet.id]=ord;
+    renderOrderList();
+  }
+  const n=findNearestPartNode(hit,wx,wy,snapRadiusMm);
+  hoverNode=n;
+  hoverNodePartUid=n?hit.uid:'';
+  draw();
+});
+syncGapWithCutter(); refreshDxfFiles(); reloadSheets(true,false);
 </script>
 </body>
 </html>
@@ -1637,8 +2258,141 @@ def index():
     return HTML_PAGE
 
 
+@app.post("/api/dxf/choose-folder")
+def api_choose_dxf_folder():
+    payload = request.get_json(silent=True) or {}
+    folder = str(payload.get("folder", "")).strip()
+    if not folder:
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            root.update_idletasks()
+            folder = filedialog.askdirectory(title="Выберите папку с DXF-файлами")
+            root.destroy()
+        except Exception as exc:
+            return jsonify({"message": f"Не удалось открыть диалог папки: {exc}"}), 400
+    if not folder:
+        return jsonify({"message": "Папка не выбрана"}), 400
+    path = Path(folder).expanduser()
+    if not path.is_dir():
+        return jsonify({"message": "Папка не найдена"}), 400
+    _save_json(DXF_FOLDER_FILE, {"folder": str(path.resolve())})
+    return jsonify({"folder": str(path.resolve())})
+
+
+@app.get("/api/dxf/files")
+def api_dxf_files():
+    folder = load_dxf_folder()
+    saved = _load_json(DXF_FILES_FILE, list)
+    if isinstance(saved, dict):
+        selected = set(str(v) for v in saved.get("files", []))
+        selection_configured = True
+    else:
+        selected = set(str(v) for v in saved) if isinstance(saved, list) else set()
+        selection_configured = bool(selected)
+    files = sorted(folder.rglob("*.dxf"), key=lambda p: p.name.lower())
+    return jsonify({
+        "folder": str(folder.resolve()),
+        "files": [{"name": p.name, "relative": str(p.relative_to(folder)), "selected": not selection_configured or p.name in selected} for p in files],
+    })
+
+
+@app.post("/api/dxf/files")
+def api_dxf_save_files():
+    names = [str(v) for v in ((request.get_json(force=True) or {}).get("files") or [])]
+    _save_json(DXF_FILES_FILE, {"files": names})
+    return jsonify({"ok": True, "count": len(names)})
+
+
+@app.post("/api/nesting/start")
+def api_nesting_start():
+    payload = request.get_json(force=True) or {}
+    try:
+        cutter_d = float(payload.get("cutter_d", DEFAULT_CUTTER_D))
+        cfg = NestingConfigDTO(
+            sheet_w=float(payload.get("sheet_w", DEFAULT_SHEET_W)),
+            sheet_h=float(payload.get("sheet_h", DEFAULT_SHEET_H)),
+            cutter_d=cutter_d,
+            part_gap=float(payload.get("part_gap", cutter_d)),
+            margin=float(payload.get("margin", DEFAULT_MARGIN)),
+            allow_rotate=bool(payload.get("allow_rotate", True)),
+            use_remnants=bool(payload.get("use_remnants", True)),
+            compact=True,
+            variant=0,
+        )
+    except (TypeError, ValueError) as exc:
+        return jsonify({"error": f"Некорректные параметры раскроя: {exc}"}), 400
+    remnants = _load_json(REMNANTS_FILE, list) if cfg.use_remnants else []
+    with NESTING_OPTIMIZER_LOCK:
+        if NESTING_OPTIMIZER["running"]:
+            return jsonify({"error": "Оптимизация уже запущена"}), 409
+        NESTING_OPTIMIZER.update({
+            "generation": NESTING_OPTIMIZER["generation"] + 1,
+            "running": True,
+            "stop_requested": False,
+            "iteration": 0,
+            "best_iteration": 0,
+            "best_score": None,
+            "best": None,
+            "config": cfg,
+            "error": "",
+        })
+        generation = NESTING_OPTIMIZER["generation"]
+    threading.Thread(target=_nesting_optimizer_worker, args=(cfg, generation, remnants), daemon=True).start()
+    return jsonify({"ok": True, "running": True})
+
+
+@app.post("/api/nesting/stop")
+def api_nesting_stop():
+    _request_nesting_stop()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/nesting/apply-best")
+def api_nesting_apply_best():
+    with NESTING_OPTIMIZER_LOCK:
+        result = NESTING_OPTIMIZER["best"]
+        cfg = NESTING_OPTIMIZER["config"]
+        if result is None or cfg is None:
+            return jsonify({"error": "Оптимальная раскладка ещё не найдена"}), 409
+        sheets, layers, new_layers, saved_layers, profiles = result
+        best_iteration = NESTING_OPTIMIZER["best_iteration"]
+        best_score = NESTING_OPTIMIZER["best_score"]
+        STATE.update_nesting(sheets, layers, new_layers, saved_layers, profiles, cfg.cutter_d, cfg.part_gap, best_iteration)
+        response = {
+            "best_iteration": best_iteration,
+            "best_score": best_score,
+            "best": {
+                "sheets": [sheet.to_dict() for sheet in sheets],
+                "layers": layers,
+                "new_layers": new_layers,
+                "saved_layers": saved_layers,
+                "profiles": profiles,
+                "remnants": _load_json(REMNANTS_FILE, list),
+                "scrap": _load_json(SCRAP_FILE, list),
+            },
+        }
+    return jsonify(response)
+
+
+@app.get("/api/nesting/status")
+def api_nesting_status():
+    with NESTING_OPTIMIZER_LOCK:
+        return jsonify({
+            "running": NESTING_OPTIMIZER["running"],
+            "iteration": NESTING_OPTIMIZER["iteration"],
+            "best_iteration": NESTING_OPTIMIZER["best_iteration"],
+            "best_score": NESTING_OPTIMIZER["best_score"],
+            "has_best": NESTING_OPTIMIZER["best"] is not None,
+            "error": NESTING_OPTIMIZER["error"],
+        })
+
+
 @app.get("/api/sheets")
 def api_sheets():
+    _cancel_nesting_for_layout_refresh()
     cutter_d = float(request.args.get("cutter_d", DEFAULT_CUTTER_D))
     cfg = NestingConfigDTO(
         sheet_w=float(request.args.get("sheet_w", DEFAULT_SHEET_W)),
@@ -1668,54 +2422,124 @@ def api_scrap_save():
 def api_scrap_repack():
     payload = request.get_json(force=True) or {}
     items = payload.get("items") or []
+    cut_items = payload.get("cut_items") or []
     cut_sheet_ids = {str(x) for x in (payload.get("cut_sheet_ids") or [])}
     cut_part_keys = {str(x) for x in (payload.get("cut_part_keys") or [])}
-    if not items and not cut_sheet_ids and not cut_part_keys:
+    cut_uids = {str(it.get("uid") or "") for it in cut_items if it.get("uid")}
+    for k in cut_part_keys:
+        if "::" in k:
+            cut_uids.add(k.split("::", 1)[1])
+
+    if not items and not cut_sheet_ids and not cut_part_keys and not cut_items:
         return jsonify({"message": "Нет выбранных деталей для перераскроя"}), 400
-    cfg = NestingConfigDTO(float(payload.get("sheet_w", DEFAULT_SHEET_W)), float(payload.get("sheet_h", DEFAULT_SHEET_H)), float(payload.get("cutter_d", DEFAULT_CUTTER_D)), float(payload.get("part_gap", DEFAULT_PART_GAP)), float(payload.get("margin", DEFAULT_MARGIN)), bool(payload.get("allow_rotate", True)), bool(payload.get("use_remnants", True)), True, 0)
+
+    cfg = NestingConfigDTO(
+        float(payload.get("sheet_w", DEFAULT_SHEET_W)),
+        float(payload.get("sheet_h", DEFAULT_SHEET_H)),
+        float(payload.get("cutter_d", DEFAULT_CUTTER_D)),
+        float(payload.get("part_gap", DEFAULT_PART_GAP)),
+        float(payload.get("margin", DEFAULT_MARGIN)),
+        bool(payload.get("allow_rotate", True)),
+        bool(payload.get("use_remnants", True)),
+        True,
+        0,
+    )
     all_remnants = _load_json(REMNANTS_FILE, list) if cfg.use_remnants else []
     current_dicts = STATE.snapshot_dicts()
+
     scrap_th = {str(it.get("thickness") or "unknown") for it in items}
+    cut_th = set()
+    for s in current_dicts:
+        sid = str(s.get("id") or "")
+        for pt in (s.get("parts") or []):
+            uid = str(pt.get("uid") or "")
+            if f"{sid}::{uid}" in cut_part_keys or uid in cut_uids:
+                cut_th.add(str(s.get("thickness") or "unknown"))
+    affected_th = scrap_th | cut_th
+
     kept_sheets: List[dict] = []
     pool_by_th: Dict[str, List[dict]] = defaultdict(list)
     excluded_parts = 0
+    excluded_uids: List[str] = []
+
     for s in current_dicts:
+        sid = str(s.get("id") or "")
         th = str(s.get("thickness") or "unknown")
-        if s["id"] in cut_sheet_ids:
+        if sid in cut_sheet_ids:
             kept_sheets.append({**s, "cut_done": True})
-        elif th in scrap_th:
-            kept_parts = []
-            for p in (s.get("parts") or []):
-                if f"{s['id']}::{p.get('uid')}" in cut_part_keys:
-                    kept_parts.append(p)
+        elif th in affected_th:
+            remaining_parts = []
+            for pt in (s.get("parts") or []):
+                uid = str(pt.get("uid") or "")
+                is_cut_part = (f"{sid}::{uid}" in cut_part_keys) or (uid in cut_uids)
+                if is_cut_part:
                     excluded_parts += 1
+                    if uid:
+                        excluded_uids.append(uid)
                 else:
-                    pool_by_th[th].append(p)
-            if kept_parts:
-                kept_sheets.append({**s, "parts": kept_parts})
+                    remaining_parts.append(pt)
+                    pool_by_th[th].append(pt)
+            if remaining_parts:
+                kept_sheets.append({**s, "parts": remaining_parts})
         else:
             kept_sheets.append(s)
+
     for it in items:
-        if str(it.get("key") or "") not in cut_part_keys:
+        key = str(it.get("key") or "")
+        uid = str(it.get("uid") or "")
+        if key in cut_part_keys or (uid and uid in cut_uids):
+            excluded_parts += 1
+            if uid:
+                excluded_uids.append(uid)
+        else:
             pool_by_th[str(it.get("thickness") or "unknown")].append(it)
+
     stamp = int(time.time())
     existing_idx = defaultdict(int)
     for s in kept_sheets:
-        existing_idx[str(s.get("thickness") or "unknown")] = max(existing_idx[str(s.get("thickness") or "unknown")], int(s.get("sheet_idx") or 0))
+        th_k = str(s.get("thickness") or "unknown")
+        existing_idx[th_k] = max(existing_idx[th_k], int(s.get("sheet_idx") or 0))
+
     repacked_dtos: List[SheetDTO] = []
     for th in sorted(pool_by_th.keys()):
         tpls = [part_dict_to_template(it, th) for it in pool_by_th[th]]
+        if not tpls:
+            continue
         packed = pack_sheets_with_remnants(tpls, cfg, [r for r in all_remnants if str(r.get("thickness", "")) == th])
         for idx, (sw, sh, is_rem, rem_id, parts) in enumerate(packed, start=1):
             num = existing_idx[th] + idx
             fill_pct = round(100.0 * sum(p.w * p.h for p in parts) / max(1.0, sw * sh), 1)
             max_y = max((p.y + p.h for p in parts), default=0.0)
-            repacked_dtos.append(SheetDTO(f"{th}mm_repack_{stamp}_{num}", th, num, sw, sh, fill_pct, max(0.0, round(sh - max_y - cfg.margin, 1)), is_rem, rem_id, True, False, cfg.cutter_d, cfg.part_gap, not cfg.allow_rotate, tuple(parts)))
+            repacked_dtos.append(
+                SheetDTO(
+                    f"{th}mm_repack_{stamp}_{num}",
+                    th,
+                    num,
+                    sw,
+                    sh,
+                    fill_pct,
+                    max(0.0, round(sh - max_y - cfg.margin, 1)),
+                    is_rem,
+                    rem_id,
+                    True,
+                    False,
+                    cfg.cutter_d,
+                    cfg.part_gap,
+                    not cfg.allow_rotate,
+                    tuple(parts),
+                )
+            )
+
     final_dtos = [_dto_from_sheet_dict(s) for s in kept_sheets] + repacked_dtos
     STATE.set_sheets(final_dtos)
     _save_json(SCRAP_FILE, [])
     focus_id = repacked_dtos[0].id if repacked_dtos else (final_dtos[0].id if final_dtos else None)
-    return jsonify({"message": f"Перераскрой: {len(repacked_dtos)} лист(а/ов), исключено деталей: {excluded_parts}.", "sheets": [s.to_dict() for s in final_dtos], "focus_sheet_id": focus_id})
+    return jsonify({
+        "message": f"Перераскладка: {len(repacked_dtos)} лист(а/ов), исключено порезанных деталей: {excluded_parts}.",
+        "sheets": [s.to_dict() for s in final_dtos],
+        "focus_sheet_id": focus_id,
+        "excluded_uids": sorted(set(excluded_uids)),
+    })
 
 
 @app.post("/api/remnants/save_from_sheet")
@@ -1747,20 +2571,42 @@ def api_layers():
 @app.get("/api/files")
 def api_files():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    return jsonify({"labels": sorted([p.name for p in OUT_DIR.glob("labels_*.png")], reverse=True), "gcode": sorted([p.name for p in OUT_DIR.glob("*.nc")], reverse=True)})
+    gcode_files = sorted([*OUT_DIR.rglob("*.cnc"), *OUT_DIR.rglob("*.nc")], key=lambda p: str(p).lower(), reverse=True)
+    label_files = sorted([*OUT_DIR.rglob("labels_*.png")], key=lambda p: str(p).lower(), reverse=True)
+    def relative_name(p: Path) -> str:
+        try:
+            return str(p.relative_to(OUT_DIR)).replace("\\", "/")
+        except ValueError:
+            return p.name
+    return jsonify({
+        "labels": [relative_name(p) for p in label_files],
+        "gcode": [relative_name(p) for p in gcode_files],
+    })
 
 
-@app.get("/api/label/<filename>")
+@app.get("/api/label/<path:filename>")
 def api_label(filename: str):
-    path = (OUT_DIR / Path(filename).name).resolve()
-    if not path.exists() or path.parent != OUT_DIR.resolve():
+    path = (OUT_DIR / filename).resolve()
+    if not path.exists() or OUT_DIR.resolve() not in path.parents:
         return "Not found", 404
     return send_file(str(path), mimetype="image/png", as_attachment=(request.args.get("download") == "1"))
 
 
+@app.delete("/api/label/<path:filename>")
+def api_delete_label(filename: str):
+    path = (OUT_DIR / filename).resolve()
+    if not path.exists() or OUT_DIR.resolve() not in path.parents or path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
+        return jsonify({"message": "Файл бирки не найден"}), 404
+    path.unlink()
+    return jsonify({"ok": True, "filename": filename})
+
+
 def _load_label_job_context(sheet_id: str, selected_uids=None) -> Optional[LabelJobDTO]:
     safe_id = Path(sheet_id).name
-    meta_path = OUT_DIR / f"labels_meta_{safe_id}.json"
+    layout_dir = get_layout_output_dir(safe_id)
+    meta_path = layout_dir / f"labels_meta_{safe_id}.json"
+    if not meta_path.exists():
+        meta_path = OUT_DIR / f"labels_meta_{safe_id}.json"
     sheet = STATE.get_sheet(safe_id)
     order: List[str] = []
     if meta_path.exists():
@@ -1790,6 +2636,26 @@ def api_label_meta(sheet_id: str):
     return jsonify({"sheet": job.sheet.to_dict(), "ordered_parts": [p.to_dict() for p in job.ordered_parts]})
 
 
+@app.post("/api/labels/preview")
+def api_labels_preview():
+    payload = request.get_json(force=True) or {}
+    sheet_id = str(payload.get("sheet_id") or "")
+    job = _load_label_job_context(sheet_id, payload.get("part_uids"))
+    if not job:
+        return jsonify({"message": "Лист не найден"}), 404
+    settings = payload.get("settings") or {}
+    cfg = {**job.config, **settings}
+    preview_job = LabelJobDTO(job.sheet, job.ordered_parts, cfg, job.selected_uids)
+    image = render_thermal_labels_image(preview_job)
+    if image is None:
+        return jsonify({"message": "Нет выбранных бирок"}), 400
+    layout_dir = get_layout_output_dir(sheet_id)
+    filename = f"labels_thermal_preview_{Path(sheet_id).name}.png"
+    out_path = layout_dir / "Бирки" / filename
+    image.save(str(out_path))
+    return jsonify({"filename": str(out_path.relative_to(OUT_DIR)).replace("\\", "/")})
+
+
 @app.post("/api/labels/rebuild")
 def api_labels_rebuild():
     payload = request.get_json(force=True) or {}
@@ -1801,15 +2667,16 @@ def api_labels_rebuild():
     job = _load_label_job_context(sheet_id, payload.get("part_uids"))
     if not job:
         return jsonify({"message": "Нет данных листа для пересборки бирок"}), 404
-    cfg = {**job.config, "label_w_mm": float(payload.get("thermal_w", 75.0)), "label_h_mm": float(payload.get("thermal_h", 120.0)), "dpi": int(payload.get("thermal_dpi", 203)), "show_logo": bool(payload.get("show_logo", True)), "show_edges": bool(payload.get("show_edges", True)), "layout_mode": str(payload.get("layout_mode", "two_up")), "rotate": 0}
+    cfg = {**job.config, "label_w_mm": float(payload.get("thermal_w", 75.0)), "label_h_mm": float(payload.get("thermal_h", 120.0)), "dpi": int(payload.get("thermal_dpi", 203)), "show_logo": bool(payload.get("show_logo", True)), "show_edges": bool(payload.get("show_edges", True)), "layout_mode": str(payload.get("layout_mode", "two_up")), "text_scale": float(payload.get("text_scale", 1.0)), "sketch_scale": float(payload.get("sketch_scale", 1.0)), "logo_scale": float(payload.get("logo_scale", 1.0)), "rotate": int(payload.get("rotate", 0))}
     job = LabelJobDTO(job.sheet, job.ordered_parts, cfg, job.selected_uids)
+    layout_dir = get_layout_output_dir(sheet_id)
     if str(payload.get("mode", "thermal")) == "thermal":
         out_name = f"labels_thermal_{sheet_id}.png"
-        export_thermal_labels_png(job, OUT_DIR / out_name)
+        export_thermal_labels_png(job, layout_dir / "Бирки" / out_name)
     else:
         out_name = f"labels_bw_{sheet_id}.png"
-        export_labels_bw_png(job, OUT_DIR / out_name, cols=int(payload.get("cols", 3)))
-    return jsonify({"message": "Бирки пересобраны", "filename": out_name})
+        export_labels_bw_png(job, layout_dir / "Бирки" / out_name, cols=int(payload.get("cols", 3)))
+    return jsonify({"message": "Бирки пересобраны", "filename": str((layout_dir / "Бирки" / out_name).relative_to(OUT_DIR)).replace("\\", "/")})
 
 
 @app.get("/api/printers")
@@ -1846,10 +2713,10 @@ def api_print_thermal():
     return jsonify({"message": f"Отправлено на {printer_name}: {len(indexed)} бирок"})
 
 
-@app.get("/api/gcode/<filename>")
+@app.get("/api/gcode/<path:filename>")
 def api_gcode(filename: str):
-    path = (OUT_DIR / Path(filename).name).resolve()
-    if not path.exists() or path.parent != OUT_DIR.resolve():
+    path = (OUT_DIR / filename).resolve()
+    if not path.exists() or OUT_DIR.resolve() not in path.parents:
         return "Not found", 404
     if request.args.get("download") == "1":
         return send_file(str(path), as_attachment=True, download_name=path.name)
@@ -1869,9 +2736,12 @@ def api_send_usb():
         return jsonify({"message": f"Путь не найден: {target}"}), 400
     dest = target / "NC_OUT"
     dest.mkdir(parents=True, exist_ok=True)
-    files = sorted(OUT_DIR.glob("*.nc")) if payload.get("all_files") else ([OUT_DIR / Path(payload.get("filename", "")).name] if (OUT_DIR / Path(payload.get("filename", "")).name).exists() else [])
+    gcode_files = [*OUT_DIR.rglob("*.cnc"), *OUT_DIR.rglob("*.nc")]
+    filename = str(payload.get("filename", "")).replace("\\", "/")
+    direct = (OUT_DIR / filename).resolve()
+    files = sorted(gcode_files) if payload.get("all_files") else ([direct] if direct.exists() and OUT_DIR.resolve() in direct.parents else [])
     if not files:
-        return jsonify({"message": "Нет .nc файлов"}), 404
+        return jsonify({"message": "Нет файлов G-кода"}), 404
     copied = [shutil.copy2(str(f), str(dest / f.name)) and f.name for f in files]
     return jsonify({"message": f"Отправлено на {dest}: {', '.join(copied)}"})
 
@@ -1884,6 +2754,34 @@ def api_open_out():
     else:
         subprocess.Popen(["xdg-open", str(OUT_DIR.resolve())])
     return jsonify({"ok": True})
+
+
+@app.post("/api/open_folder")
+def api_open_folder():
+    payload = request.get_json(silent=True) or {}
+    kind = str(payload.get("kind", "root"))
+    if kind == "dxf":
+        path = load_dxf_folder()
+    elif kind == "labels":
+        sheet_id = str(payload.get("sheet_id", "")).strip()
+        path = get_layout_output_dir(sheet_id) / "Бирки" if sheet_id else OUT_DIR
+    elif kind == "gcode":
+        sheet_id = str(payload.get("sheet_id", "")).strip()
+        path = get_layout_output_dir(sheet_id) / "G-код" if sheet_id else OUT_DIR
+    elif kind == "layout":
+        current_sheet_id = str(payload.get("sheet_id", "")).strip()
+        if not current_sheet_id:
+            path = OUT_DIR
+        else:
+            path = get_layout_output_dir(current_sheet_id)
+    else:
+        path = OUT_DIR
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        os.startfile(str(path.resolve()))
+    else:
+        subprocess.Popen(["xdg-open", str(path.resolve())])
+    return jsonify({"ok": True, "folder": str(path.resolve())})
 
 
 @app.post("/api/export")
@@ -1903,12 +2801,13 @@ def api_export():
     save_layer_profiles(profiles)
 
     ordered_parts = resolve_ordered_parts(sheet, order, None)
-    job = GCodeJobDTO(sheet, ordered_parts, tuple(order), entry_points, float(payload.get("cutter_d", DEFAULT_CUTTER_D)), origin, profiles)  # type: ignore[arg-type]
+    job = GCodeJobDTO(sheet, ordered_parts, tuple(order), entry_points, float(payload.get("cutter_d", DEFAULT_CUTTER_D)), origin, profiles)
     gcode_res = generate_gcode_service(job)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    _save_json(ORDER_FILE, {"sheet_id": sheet.id, "order": order, "entry_points": {k: {"x": v[0], "y": v[1]} for k, v in entry_points.items()}, "origin": origin})
-    (OUT_DIR / gcode_res.filename).write_text("\n".join(gcode_res.lines) + "\n", encoding="ascii")
+    layout_dir = get_layout_output_dir(sheet.id)
+    _save_json(layout_dir / "cut_order.json", {"sheet_id": sheet.id, "order": order, "entry_points": {k: {"x": v[0], "y": v[1]} for k, v in entry_points.items()}, "origin": origin})
+    (layout_dir / "G-код" / gcode_res.filename).write_bytes(("\r\n".join(gcode_res.lines) + "\r\n").encode("ascii"))
 
     doc = ezdxf.new("R2000")
     msp = doc.modelspace()
@@ -1921,11 +2820,11 @@ def api_export():
         for lay, hx, hy, hr in p.holes:
             msp.add_circle(apply_origin(hx, hy, sw, sh, origin), hr, dxfattribs={"layer": lay})
         msp.add_text(f"{idx}:{p.label}", dxfattribs={"height": 25.0, "insert": apply_origin(p.x + 15.0, p.y + 15.0, sw, sh, origin)})
-    dxf_path = OUT_DIR / f"nested_{sheet.id}.dxf"
+    dxf_path = layout_dir / f"nested_{sheet.id}.dxf"
     doc.saveas(str(dxf_path))
 
-    labels_path = OUT_DIR / f"labels_bw_{sheet.id}.png"
-    _save_json(OUT_DIR / f"labels_meta_{sheet.id}.json", {"sheet": sheet.to_dict(), "ordered_parts": [p.to_dict() for p in ordered_parts], "order": order})
+    labels_path = layout_dir / "Бирки" / f"labels_bw_{sheet.id}.png"
+    _save_json(layout_dir / f"labels_meta_{sheet.id}.json", {"sheet": sheet.to_dict(), "ordered_parts": [p.to_dict() for p in ordered_parts], "order": order})
     label_job = LabelJobDTO(sheet, ordered_parts, {**load_thermal_settings(), "show_logo": bool(payload.get("label_logo", True)), "show_edges": bool(payload.get("label_edges", True))})
     export_labels_bw_png(label_job, labels_path, cols=int(payload.get("label_cols", 3)))
 
